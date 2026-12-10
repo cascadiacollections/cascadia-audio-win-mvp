@@ -5,7 +5,7 @@ use std::os::raw::c_char;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -14,7 +14,7 @@ use cpal::{
     traits::{DeviceTrait, HostTrait, StreamTrait},
     BufferSize,
 };
-use futures::StreamExt;
+use futures::{Stream, StreamExt};
 use reqwest::header::{HeaderValue, CONTENT_TYPE};
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::CodecParameters;
@@ -43,8 +43,20 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("failed to create tokio runtime")
 });
 
+/// Generation of the most recently started playback session. A session that
+/// has been stopped and superseded by a newer start keeps its old generation,
+/// so its threads can tell they no longer own the global playback state.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Serialises start, stop, session state writes and session teardown.
+static SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+/// Frames per output callback requested from the device.
+const OUTPUT_BUFFER_FRAMES: u32 = 8192;
+/// Longest a stream that ended normally waits for its queued audio to play.
+const MAX_DRAIN_WAIT: Duration = Duration::from_secs(5);
+
 #[repr(u32)]
-#[derive(Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum PlaybackState {
     Stopped = 0,
     Starting = 1,
@@ -85,32 +97,113 @@ fn clear_error() {
     }
 }
 
+fn lock_session() -> MutexGuard<'static, ()> {
+    SESSION_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// One playback session, started by a successful `cascadia_audio_start`.
+///
+/// Every thread a session spawns carries its `Session` and only touches the
+/// global playback state while it is still the current generation, so a
+/// stopped session that is slow to wind down cannot clobber a newer one.
+#[derive(Copy, Clone, Debug)]
+struct Session {
+    generation: u64,
+}
+
+impl Session {
+    /// Claims playback for a new session. Returns `None` if a session is
+    /// already playing.
+    fn begin() -> Option<Self> {
+        let _guard = lock_session();
+        if PLAYING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+
+        let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        DECODED_PACKETS.store(0, Ordering::SeqCst);
+        DECODE_ERRORS.store(0, Ordering::SeqCst);
+        QUEUED_BUFFERS.store(0, Ordering::SeqCst);
+        UNDERRUNS.store(0, Ordering::SeqCst);
+        LATENCY_MS.store(0, Ordering::SeqCst);
+        RECONNECTS.store(0, Ordering::SeqCst);
+        BUFFERED_SAMPLES.store(0, Ordering::SeqCst);
+        clear_error();
+        set_state(PlaybackState::Starting);
+        Some(Self { generation })
+    }
+
+    fn is_current(self) -> bool {
+        GENERATION.load(Ordering::SeqCst) == self.generation
+    }
+
+    /// True while this session should keep streaming.
+    fn is_active(self) -> bool {
+        self.is_current() && PLAYING.load(Ordering::SeqCst)
+    }
+
+    /// True if the session ended because it was stopped or superseded, as
+    /// opposed to failing on its own.
+    fn stop_requested(self) -> bool {
+        !self.is_current() || stop_requested()
+    }
+
+    fn set_state(self, state: PlaybackState) {
+        let _guard = lock_session();
+        if self.is_current() {
+            set_state(state);
+        }
+    }
+
+    /// Publishes the session's outcome, unless a newer session owns the
+    /// playback state by now.
+    fn finish(self, result: Result<()>) {
+        let _guard = lock_session();
+        if !self.is_current() {
+            return;
+        }
+        PLAYING.store(false, Ordering::SeqCst);
+        if let Err(error) = result {
+            set_error(&error.to_string());
+        } else if state() != PlaybackState::Error {
+            set_state(PlaybackState::Stopped);
+        }
+    }
+}
+
 fn update_latency(sample_rate: u32, channels: usize) {
     let buffered_samples = BUFFERED_SAMPLES.load(Ordering::Relaxed);
-    if sample_rate == 0 || channels == 0 {
-        LATENCY_MS.store(0, Ordering::Relaxed);
-        return;
-    }
-    let samples_per_ms = (u64::from(sample_rate) * channels as u64).max(1) / 1000;
-    if samples_per_ms == 0 {
-        LATENCY_MS.store(0, Ordering::Relaxed);
-    } else {
-        LATENCY_MS.store(buffered_samples / samples_per_ms, Ordering::Relaxed);
-    }
+    let samples_per_second = u64::from(sample_rate).saturating_mul(channels as u64);
+    let latency_ms = buffered_samples
+        .saturating_mul(1000)
+        .checked_div(samples_per_second)
+        .unwrap_or(0);
+    LATENCY_MS.store(latency_ms, Ordering::Relaxed);
 }
 
 static BUFFERED_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
+fn saturating_sub_atomic(counter: &AtomicU64, count: u64) {
+    let mut current = counter.load(Ordering::Relaxed);
+    while let Err(actual) = counter.compare_exchange_weak(
+        current,
+        current.saturating_sub(count),
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        current = actual;
+    }
+}
+
 fn consume_buffered_samples(count: u64) {
-    let _ = BUFFERED_SAMPLES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_sub(count))
-    });
+    saturating_sub_atomic(&BUFFERED_SAMPLES, count);
 }
 
 fn consume_queued_buffers(count: u64) {
-    let _ = QUEUED_BUFFERS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
-        Some(current.saturating_sub(count))
-    });
+    saturating_sub_atomic(&QUEUED_BUFFERS, count);
 }
 
 fn stop_requested() -> bool {
@@ -126,8 +219,15 @@ fn trim_queued_frames(queue: &mut VecDeque<Vec<f32>>, max_len: usize) {
     }
 }
 
+/// Starts playing the stream at `url`. Returns 1 if playback started, 0 if
+/// the URL was rejected or a stream is already playing.
+///
+/// # Safety
+///
+/// `url` must be null or point to a NUL-terminated string that stays valid
+/// for the duration of the call.
 #[no_mangle]
-pub extern "C" fn cascadia_audio_start(url: *const c_char) -> i32 {
+pub unsafe extern "C" fn cascadia_audio_start(url: *const c_char) -> i32 {
     // Validate before claiming PLAYING, so a rejected call is never
     // observable as playing by a concurrent cascadia_audio_is_playing().
     if url.is_null() {
@@ -135,6 +235,7 @@ pub extern "C" fn cascadia_audio_start(url: *const c_char) -> i32 {
         return 0;
     }
 
+    // SAFETY: the caller guarantees a non-null `url` is a valid C string.
     let url = unsafe { CStr::from_ptr(url) };
     let url = match url.to_str() {
         Ok(value) => value.to_owned(),
@@ -144,31 +245,13 @@ pub extern "C" fn cascadia_audio_start(url: *const c_char) -> i32 {
         }
     };
 
-    if PLAYING
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
+    let Some(session) = Session::begin() else {
         return 0;
-    }
-
-    DECODED_PACKETS.store(0, Ordering::SeqCst);
-    DECODE_ERRORS.store(0, Ordering::SeqCst);
-    QUEUED_BUFFERS.store(0, Ordering::SeqCst);
-    UNDERRUNS.store(0, Ordering::SeqCst);
-    LATENCY_MS.store(0, Ordering::SeqCst);
-    RECONNECTS.store(0, Ordering::SeqCst);
-    BUFFERED_SAMPLES.store(0, Ordering::SeqCst);
-    clear_error();
-    set_state(PlaybackState::Starting);
+    };
 
     std::thread::spawn(move || {
-        let result = RUNTIME.block_on(stream_and_play(url));
-        PLAYING.store(false, Ordering::SeqCst);
-        if let Err(error) = result {
-            set_error(&error.to_string());
-        } else if state() != PlaybackState::Error {
-            set_state(PlaybackState::Stopped);
-        }
+        let result = RUNTIME.block_on(stream_and_play(session, url));
+        session.finish(result);
     });
 
     1
@@ -176,6 +259,7 @@ pub extern "C" fn cascadia_audio_start(url: *const c_char) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn cascadia_audio_stop() -> i32 {
+    let _guard = lock_session();
     if PLAYING.swap(false, Ordering::SeqCst) {
         set_state(PlaybackState::Stopping);
     }
@@ -196,8 +280,15 @@ pub extern "C" fn cascadia_audio_state() -> i32 {
     PLAYBACK_STATE.load(Ordering::SeqCst) as i32
 }
 
+/// Copies the last error message into `buffer` as a NUL-terminated UTF-8
+/// string, truncated to fit. Returns the number of bytes copied, excluding
+/// the terminator.
+///
+/// # Safety
+///
+/// `buffer` must be null or valid for writes of `buffer_len` bytes.
 #[no_mangle]
-pub extern "C" fn cascadia_audio_last_error(buffer: *mut u8, buffer_len: usize) -> i32 {
+pub unsafe extern "C" fn cascadia_audio_last_error(buffer: *mut u8, buffer_len: usize) -> i32 {
     if buffer.is_null() || buffer_len == 0 {
         return 0;
     }
@@ -205,6 +296,8 @@ pub extern "C" fn cascadia_audio_last_error(buffer: *mut u8, buffer_len: usize) 
     let copied = if let Ok(lock) = LAST_ERROR.lock() {
         let bytes = lock.as_bytes();
         let len = bytes.len().min(buffer_len.saturating_sub(1));
+        // SAFETY: the caller guarantees `buffer` holds `buffer_len` bytes,
+        // and `len < buffer_len`.
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, len);
             *buffer.add(len) = 0;
@@ -217,8 +310,13 @@ pub extern "C" fn cascadia_audio_last_error(buffer: *mut u8, buffer_len: usize) 
     copied as i32
 }
 
+/// Writes the decode counters. Returns 0 if any pointer is null.
+///
+/// # Safety
+///
+/// Each pointer must be null or valid for a `u64` write.
 #[no_mangle]
-pub extern "C" fn cascadia_audio_debug_counters(
+pub unsafe extern "C" fn cascadia_audio_debug_counters(
     decoded_packets: *mut u64,
     decode_errors: *mut u64,
     queued_buffers: *mut u64,
@@ -227,6 +325,7 @@ pub extern "C" fn cascadia_audio_debug_counters(
         return 0;
     }
 
+    // SAFETY: the caller guarantees each non-null pointer is writable.
     unsafe {
         *decoded_packets = DECODED_PACKETS.load(Ordering::SeqCst);
         *decode_errors = DECODE_ERRORS.load(Ordering::SeqCst);
@@ -236,8 +335,13 @@ pub extern "C" fn cascadia_audio_debug_counters(
     1
 }
 
+/// Writes the playback telemetry. Returns 0 if any pointer is null.
+///
+/// # Safety
+///
+/// Each pointer must be null or valid for a `u64` write.
 #[no_mangle]
-pub extern "C" fn cascadia_audio_debug_telemetry(
+pub unsafe extern "C" fn cascadia_audio_debug_telemetry(
     underruns: *mut u64,
     latency_ms: *mut u64,
     reconnects: *mut u64,
@@ -246,6 +350,7 @@ pub extern "C" fn cascadia_audio_debug_telemetry(
         return 0;
     }
 
+    // SAFETY: the caller guarantees each non-null pointer is writable.
     unsafe {
         *underruns = UNDERRUNS.load(Ordering::SeqCst);
         *latency_ms = LATENCY_MS.load(Ordering::SeqCst);
@@ -257,11 +362,11 @@ pub extern "C" fn cascadia_audio_debug_telemetry(
 
 const MAX_RECONNECT_ATTEMPTS: usize = 3;
 
-async fn stream_and_play(url: String) -> Result<()> {
+async fn stream_and_play(session: Session, url: String) -> Result<()> {
     let mut attempts = 0usize;
     loop {
-        if !PLAYING.load(Ordering::SeqCst) {
-            return if state() == PlaybackState::Stopping {
+        if !session.is_active() {
+            return if session.stop_requested() {
                 Ok(())
             } else {
                 Err(anyhow!("playback stopped unexpectedly"))
@@ -269,17 +374,20 @@ async fn stream_and_play(url: String) -> Result<()> {
         }
 
         if attempts == 0 {
-            set_state(PlaybackState::Starting);
+            session.set_state(PlaybackState::Starting);
         } else {
             RECONNECTS.fetch_add(1, Ordering::SeqCst);
-            set_state(PlaybackState::Reconnecting);
+            session.set_state(PlaybackState::Reconnecting);
             tokio::time::sleep(Duration::from_secs((attempts as u64).min(5))).await;
+            if !session.is_active() {
+                continue;
+            }
         }
 
-        let result = stream_and_play_once(&url).await;
+        let result = stream_and_play_once(session, &url).await;
         match result {
             Ok(()) => return Ok(()),
-            Err(_err) if stop_requested() => return Ok(()),
+            Err(_err) if session.stop_requested() => return Ok(()),
             Err(err) if attempts >= MAX_RECONNECT_ATTEMPTS => {
                 return Err(anyhow!(
                     "playback failed after {} reconnect attempts: {err}",
@@ -293,7 +401,25 @@ async fn stream_and_play(url: String) -> Result<()> {
     }
 }
 
-async fn stream_and_play_once(url: &str) -> Result<()> {
+/// Parses an `icy-metaint` header value. Zero means the server sends no
+/// metadata blocks, the same as a missing header.
+fn parse_icy_metaint(value: Option<&str>) -> Option<usize> {
+    value
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .filter(|&interval| interval > 0)
+}
+
+/// An HTTP audio stream with its first body chunk already read for sniffing.
+struct HttpStream<S> {
+    icy_interval: Option<usize>,
+    content_type: Option<String>,
+    first_chunk: Option<Bytes>,
+    body: S,
+}
+
+async fn open_http_stream(
+    url: &str,
+) -> Result<HttpStream<impl Stream<Item = reqwest::Result<Bytes>> + Send + Unpin + 'static>> {
     let client = reqwest::Client::new();
     let response = client
         .get(url)
@@ -308,50 +434,82 @@ async fn stream_and_play_once(url: &str) -> Result<()> {
         .error_for_status()
         .with_context(|| format!("stream returned non-success status: {url}"))?;
 
-    let icy_interval = response
-        .headers()
-        .get("icy-metaint")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<usize>().ok());
+    let icy_interval = parse_icy_metaint(
+        response
+            .headers()
+            .get("icy-metaint")
+            .and_then(|v| v.to_str().ok()),
+    );
     let content_type = response
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(|s| s.to_owned());
 
-    let mut stream = response.bytes_stream();
-    let first_chunk = match stream.next().await {
+    let mut body = response.bytes_stream();
+    let first_chunk = match body.next().await {
         Some(Ok(chunk)) => Some(chunk),
         Some(Err(err)) => return Err(anyhow!("stream read failed: {err}")),
         None => None,
     };
 
-    let sniff = first_chunk.as_deref();
-    if is_likely_aac(content_type.as_deref(), url, sniff) {
-        set_state(PlaybackState::Buffering);
-        return decode_aac_ffmpeg(url);
-    }
+    Ok(HttpStream {
+        icy_interval,
+        content_type,
+        first_chunk,
+        body,
+    })
+}
 
-    let (tx, rx) = mpsc::sync_channel::<Bytes>(32);
+/// Forwards the HTTP body to the decoder thread. A network error is passed
+/// on as an `Err` item, so the decoder can tell it apart from the end of the
+/// stream; the channel closes after it.
+fn spawn_producer<S>(
+    session: Session,
+    first_chunk: Option<Bytes>,
+    mut body: S,
+) -> (Receiver<IoResult<Bytes>>, tokio::task::JoinHandle<()>)
+where
+    S: Stream<Item = reqwest::Result<Bytes>> + Send + Unpin + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel::<IoResult<Bytes>>(32);
     if let Some(chunk) = first_chunk {
-        let _ = tx.send(chunk);
+        let _ = tx.send(Ok(chunk));
     }
 
-    let producer = tokio::spawn(async move {
-        while PLAYING.load(Ordering::SeqCst) {
-            match stream.next().await {
+    let producer = RUNTIME.spawn(async move {
+        while session.is_active() {
+            match body.next().await {
                 Some(Ok(chunk)) => {
-                    if tx.send(chunk).is_err() {
+                    if tx.send(Ok(chunk)).is_err() {
                         break;
                     }
                 }
-                Some(Err(_)) | None => break,
+                Some(Err(err)) => {
+                    let _ = tx.send(Err(IoError::other(format!("stream read failed: {err}"))));
+                    break;
+                }
+                None => break,
             }
         }
     });
 
-    set_state(PlaybackState::Buffering);
-    let playback_result = decode_and_play(rx, content_type, icy_interval);
+    (rx, producer)
+}
+
+async fn stream_and_play_once(session: Session, url: &str) -> Result<()> {
+    let stream = open_http_stream(url).await?;
+
+    let sniff = stream.first_chunk.as_deref();
+    if is_likely_aac(stream.content_type.as_deref(), url, sniff) {
+        session.set_state(PlaybackState::Buffering);
+        return decode_aac_ffmpeg(session, url);
+    }
+
+    let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
+
+    session.set_state(PlaybackState::Buffering);
+    let playback_result = decode_and_play(session, rx, stream.content_type, stream.icy_interval);
     let _ = producer.await;
     playback_result
 }
@@ -391,19 +549,27 @@ fn is_likely_aac(content_type: Option<&str>, url: &str, sniff: Option<&[u8]>) ->
     false
 }
 
-fn decode_and_play(
-    rx: Receiver<Bytes>,
-    content_type: Option<String>,
+/// A probed stream and a decoder for its default audio track.
+struct SymphoniaTrack {
+    format: Box<dyn FormatReader>,
+    decoder: Box<dyn AudioDecoder>,
+    track_id: u32,
+}
+
+/// Probes the stream and builds a decoder for its default audio track.
+fn open_symphonia_decoder(
+    session: Session,
+    rx: Receiver<IoResult<Bytes>>,
+    content_type: Option<&str>,
     icy_interval: Option<usize>,
-) -> Result<()> {
-    set_state(PlaybackState::Buffering);
-    let prebuffer = prebuffer_stream(&rx, 64 * 1024, Duration::from_secs(3));
+) -> Result<SymphoniaTrack> {
+    let prebuffer = prebuffer_stream(session, &rx, 64 * 1024, Duration::from_secs(3));
     let source = ChannelSource::new(rx, icy_interval, prebuffer);
 
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
 
     let mut hint = Hint::new();
-    if let Some(ct) = content_type.as_deref() {
+    if let Some(ct) = content_type {
         if ct.contains("aac") {
             hint.with_extension("aac");
         } else if ct.contains("ogg") {
@@ -413,7 +579,7 @@ fn decode_and_play(
         }
     }
 
-    let mut format = get_probe().probe(
+    let format = get_probe().probe(
         &hint,
         mss,
         FormatOptions::default(),
@@ -428,8 +594,26 @@ fn decode_and_play(
         return Err(anyhow!("default track has no audio codec parameters"));
     };
 
-    let mut decoder =
-        get_codecs().make_audio_decoder(codec_params, &AudioDecoderOptions::default())?;
+    let decoder = get_codecs().make_audio_decoder(codec_params, &AudioDecoderOptions::default())?;
+    Ok(SymphoniaTrack {
+        format,
+        decoder,
+        track_id,
+    })
+}
+
+fn decode_and_play(
+    session: Session,
+    rx: Receiver<IoResult<Bytes>>,
+    content_type: Option<String>,
+    icy_interval: Option<usize>,
+) -> Result<()> {
+    session.set_state(PlaybackState::Buffering);
+    let SymphoniaTrack {
+        mut format,
+        mut decoder,
+        track_id,
+    } = open_symphonia_decoder(session, rx, content_type.as_deref(), icy_interval)?;
     let (ring_tx, ring_rx) = mpsc::sync_channel::<Vec<f32>>(64);
 
     let host = cpal::default_host();
@@ -440,41 +624,39 @@ fn decode_and_play(
     let output_channels = usize::from(config.channels);
     let output_sample_rate = config.sample_rate;
 
+    // Set by the callback once the decoder has finished and every queued
+    // buffer has been handed to the device.
+    let drained = Arc::new(AtomicBool::new(false));
+    let drained_in_callback = Arc::clone(&drained);
     let mut current = Vec::<f32>::new();
     let mut current_idx = 0usize;
     let stream = device.build_output_stream(
         config,
         move |output: &mut [f32], _| {
-            if !PLAYING.load(Ordering::SeqCst) {
+            if !session.is_active() {
                 output.fill(0.0);
                 return;
             }
 
             let volume = f32::from_bits(VOLUME_BITS.load(Ordering::Relaxed));
-            let mut consumed = 0u64;
-            let mut had_underrun = false;
-
-            for sample in output.iter_mut() {
-                if current_idx >= current.len() {
-                    match ring_rx.try_recv() {
-                        Ok(next) => {
-                            current = next;
-                            current_idx = 0;
-                            consume_queued_buffers(1);
-                        }
-                        Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => {
-                            had_underrun = true;
-                            *sample = 0.0;
-                            continue;
-                        }
+            let (consumed, had_underrun) = fill_output(
+                output,
+                &mut current,
+                &mut current_idx,
+                volume,
+                || match ring_rx.try_recv() {
+                    Ok(next) => {
+                        consume_queued_buffers(1);
+                        Some(next)
                     }
-                }
-
-                *sample = current[current_idx] * volume;
-                current_idx += 1;
-                consumed += 1;
-            }
-            if had_underrun {
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => {
+                        drained_in_callback.store(true, Ordering::SeqCst);
+                        None
+                    }
+                },
+            );
+            if had_underrun && !drained_in_callback.load(Ordering::SeqCst) {
                 UNDERRUNS.fetch_add(1, Ordering::Relaxed);
             }
             consume_buffered_samples(consumed);
@@ -484,21 +666,111 @@ fn decode_and_play(
         None,
     )?;
     stream.play()?;
-    set_state(PlaybackState::Playing);
+    session.set_state(PlaybackState::Playing);
 
+    // decode_loop owns ring_tx, so the channel closes when it returns.
     decode_loop(
+        session,
         &mut *format,
         &mut *decoder,
         ring_tx,
         track_id,
         output_channels,
     )?;
-    std::thread::sleep(Duration::from_millis(10));
+
+    // The stream ended normally: let the queued audio play out before the
+    // output stream is dropped, unless playback is stopped meanwhile.
+    let started = Instant::now();
+    while session.is_active()
+        && !drained.load(Ordering::SeqCst)
+        && started.elapsed() < MAX_DRAIN_WAIT
+    {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if session.is_active() && drained.load(Ordering::SeqCst) && output_sample_rate > 0 {
+        // The device still holds up to one callback's worth of samples.
+        std::thread::sleep(Duration::from_secs_f64(
+            f64::from(OUTPUT_BUFFER_FRAMES) / f64::from(output_sample_rate),
+        ));
+    }
     Ok(())
 }
 
-fn decode_aac_ffmpeg(url: &str) -> Result<()> {
-    set_state(PlaybackState::Buffering);
+/// Copies queued PCM into `output`, carrying a partly played buffer over to
+/// the next callback in `current`/`current_idx`. `next_buffer` is asked for a
+/// new buffer each time the current one is used up.
+///
+/// Returns the number of queued samples written and whether the queue ran dry
+/// before `output` was full (the rest of `output` is then silence).
+fn fill_output(
+    output: &mut [f32],
+    current: &mut Vec<f32>,
+    current_idx: &mut usize,
+    volume: f32,
+    mut next_buffer: impl FnMut() -> Option<Vec<f32>>,
+) -> (u64, bool) {
+    let mut written = 0usize;
+    while written < output.len() {
+        if *current_idx >= current.len() {
+            match next_buffer() {
+                Some(next) => {
+                    *current = next;
+                    *current_idx = 0;
+                    continue;
+                }
+                None => {
+                    output[written..].fill(0.0);
+                    return (written as u64, true);
+                }
+            }
+        }
+
+        let count = (output.len() - written).min(current.len() - *current_idx);
+        let source = &current[*current_idx..*current_idx + count];
+        for (sample, &value) in output[written..written + count].iter_mut().zip(source) {
+            *sample = value * volume;
+        }
+        written += count;
+        *current_idx += count;
+    }
+    (written as u64, false)
+}
+
+/// Decodes ffmpeg's f32le output. Pipe reads can end anywhere, so the 1-3
+/// bytes of an incomplete trailing sample are kept for the next read.
+#[derive(Default)]
+struct F32leReader {
+    carry: [u8; 4],
+    carry_len: usize,
+}
+
+impl F32leReader {
+    fn decode(&mut self, bytes: &[u8]) -> Vec<f32> {
+        let mut samples = Vec::with_capacity((self.carry_len + bytes.len()) / 4);
+        let mut rest = bytes;
+
+        if self.carry_len > 0 {
+            let take = (4 - self.carry_len).min(rest.len());
+            self.carry[self.carry_len..self.carry_len + take].copy_from_slice(&rest[..take]);
+            self.carry_len += take;
+            rest = &rest[take..];
+            if self.carry_len < 4 {
+                return samples;
+            }
+            samples.push(f32::from_le_bytes(self.carry));
+            self.carry_len = 0;
+        }
+
+        let (whole, tail) = rest.as_chunks::<4>();
+        samples.extend(whole.iter().map(|&bytes| f32::from_le_bytes(bytes)));
+        self.carry[..tail.len()].copy_from_slice(tail);
+        self.carry_len = tail.len();
+        samples
+    }
+}
+
+fn decode_aac_ffmpeg(session: Session, url: &str) -> Result<()> {
+    session.set_state(PlaybackState::Buffering);
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -559,7 +831,8 @@ fn decode_aac_ffmpeg(url: &str) -> Result<()> {
     let stdout_thread = std::thread::spawn(move || -> Result<()> {
         let mut child_stdout = child_stdout;
         let mut buffer = [0u8; 65536];
-        while PLAYING.load(Ordering::SeqCst) {
+        let mut reader = F32leReader::default();
+        while session.is_active() {
             let n = match child_stdout.read(&mut buffer) {
                 Ok(n) => n,
                 Err(err) if err.kind() == ErrorKind::UnexpectedEof => break,
@@ -569,13 +842,7 @@ fn decode_aac_ffmpeg(url: &str) -> Result<()> {
                 break;
             }
 
-            let mut samples = Vec::with_capacity(n / 4);
-            let mut offset = 0usize;
-            while offset + 4 <= n {
-                let bytes = &buffer[offset..offset + 4];
-                samples.push(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
-                offset += 4;
-            }
+            let samples = reader.decode(&buffer[..n]);
             if samples.is_empty() {
                 continue;
             }
@@ -600,7 +867,7 @@ fn decode_aac_ffmpeg(url: &str) -> Result<()> {
         Ok(())
     });
 
-    while PLAYING.load(Ordering::SeqCst) {
+    while session.is_active() {
         if let Some(status) = ffmpeg.try_wait()? {
             return Err(anyhow!("ffmpeg exited unexpectedly: {status}"));
         }
@@ -615,42 +882,27 @@ fn decode_aac_ffmpeg(url: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(10));
     }
 
+    let mut current = Vec::<f32>::new();
+    let mut current_idx = 0usize;
     let stream = device.build_output_stream(
         config,
         move |output: &mut [f32], _| {
-            if !PLAYING.load(Ordering::SeqCst) {
+            if !session.is_active() {
                 output.fill(0.0);
                 return;
             }
 
             let volume = f32::from_bits(VOLUME_BITS.load(Ordering::Relaxed));
             let mut queue_guard = queue_for_callback.lock().expect("audio queue poisoned");
-            let mut pending = queue_guard.pop_front();
-            if pending.is_some() {
-                consume_queued_buffers(1);
-            }
-            let mut pending_index = 0usize;
-            let mut consumed = 0u64;
-            let mut had_underrun = false;
-            for sample in output.iter_mut() {
-                if pending.is_none()
-                    || pending_index >= pending.as_ref().map(|frame| frame.len()).unwrap_or(0)
-                {
-                    pending = queue_guard.pop_front();
-                    pending_index = 0;
-                    if pending.is_some() {
+            let (consumed, had_underrun) =
+                fill_output(output, &mut current, &mut current_idx, volume, || {
+                    let next = queue_guard.pop_front();
+                    if next.is_some() {
                         consume_queued_buffers(1);
                     }
-                }
-                if let Some(frame) = pending.as_ref() {
-                    *sample = frame[pending_index] * volume;
-                    consumed += 1;
-                } else {
-                    had_underrun = true;
-                    *sample = 0.0;
-                }
-                pending_index += 1;
-            }
+                    next
+                });
+            drop(queue_guard);
             if had_underrun {
                 UNDERRUNS.fetch_add(1, Ordering::Relaxed);
             }
@@ -661,10 +913,10 @@ fn decode_aac_ffmpeg(url: &str) -> Result<()> {
         None,
     )?;
     stream.play()?;
-    set_state(PlaybackState::Playing);
+    session.set_state(PlaybackState::Playing);
 
     let mut ffmpeg_exit = None;
-    while PLAYING.load(Ordering::SeqCst) {
+    while session.is_active() {
         if let Some(status) = ffmpeg.try_wait()? {
             ffmpeg_exit = Some(status);
             break;
@@ -683,17 +935,30 @@ fn decode_aac_ffmpeg(url: &str) -> Result<()> {
     Ok(())
 }
 
+/// A read error from symphonia ends playback normally only if the stream
+/// itself ended. Anything else (a dropped connection) is a failure, so the
+/// caller takes the reconnect path.
+fn read_error(error: IoError) -> Result<()> {
+    if error.kind() == ErrorKind::UnexpectedEof {
+        Ok(())
+    } else {
+        Err(anyhow!("stream read failed: {error}"))
+    }
+}
+
 fn decode_loop(
+    session: Session,
     format: &mut dyn FormatReader,
     decoder: &mut dyn AudioDecoder,
     ring_tx: SyncSender<Vec<f32>>,
     track_id: u32,
     output_channels: usize,
 ) -> Result<()> {
-    while PLAYING.load(Ordering::SeqCst) {
+    while session.is_active() {
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
-            Ok(None) | Err(SymphoniaError::IoError(_)) => break,
+            Ok(None) => break,
+            Err(SymphoniaError::IoError(error)) => return read_error(error),
             Err(error) => return Err(anyhow!("format read error: {error}")),
         };
 
@@ -707,7 +972,7 @@ fn decode_loop(
                 DECODE_ERRORS.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
-            Err(SymphoniaError::IoError(_)) => break,
+            Err(SymphoniaError::IoError(error)) => return read_error(error),
             Err(error) => return Err(anyhow!("decoder error: {error}")),
         };
         DECODED_PACKETS.fetch_add(1, Ordering::Relaxed);
@@ -730,14 +995,14 @@ fn select_output_config(device: &cpal::Device) -> Result<cpal::StreamConfig> {
     let default_config = device.default_output_config()?;
     if default_config.sample_format() == cpal::SampleFormat::F32 {
         let mut config = default_config.config();
-        config.buffer_size = BufferSize::Fixed(8192);
+        config.buffer_size = BufferSize::Fixed(OUTPUT_BUFFER_FRAMES);
         return Ok(config);
     }
 
     let mut supported = device.supported_output_configs()?;
     if let Some(config) = supported.find(|cfg| cfg.sample_format() == cpal::SampleFormat::F32) {
         let mut config = config.with_max_sample_rate().config();
-        config.buffer_size = BufferSize::Fixed(8192);
+        config.buffer_size = BufferSize::Fixed(OUTPUT_BUFFER_FRAMES);
         return Ok(config);
     }
 
@@ -756,9 +1021,12 @@ fn remix_channels(input: &[f32], input_channels: usize, output_channels: usize) 
     let mut remixed = Vec::with_capacity((input.len() / input_channels) * output_channels);
     for frame in input.chunks_exact(input_channels) {
         match (input_channels, output_channels) {
-            (1, 2) => {
-                remixed.push(frame[0]);
-                remixed.push(frame[0]);
+            (1, _) => {
+                // Mono goes to the front left and right speakers, which are
+                // channels 0 and 1 in every output layout.
+                for channel in 0..output_channels {
+                    remixed.push(if channel < 2 { frame[0] } else { 0.0 });
+                }
             }
             (2, 1) => {
                 remixed.push((frame[0] + frame[1]) * 0.5);
@@ -775,20 +1043,23 @@ fn remix_channels(input: &[f32], input_channels: usize, output_channels: usize) 
 }
 
 struct ChannelSource {
-    rx: Mutex<Receiver<Bytes>>,
-    prebuffered_chunks: VecDeque<Bytes>,
+    rx: Mutex<Receiver<IoResult<Bytes>>>,
+    prebuffered_chunks: VecDeque<IoResult<Bytes>>,
     icy_interval: Option<usize>,
     bytes_until_meta: usize,
     current_chunk: Option<Bytes>,
     chunk_offset: usize,
+    /// A network failure, repeated on every read once it has been seen.
+    failure: Option<(ErrorKind, String)>,
 }
 
 impl ChannelSource {
     fn new(
-        rx: Receiver<Bytes>,
+        rx: Receiver<IoResult<Bytes>>,
         icy_interval: Option<usize>,
-        prebuffered_chunks: VecDeque<Bytes>,
+        prebuffered_chunks: VecDeque<IoResult<Bytes>>,
     ) -> Self {
+        let icy_interval = icy_interval.filter(|&interval| interval > 0);
         let bytes_until_meta = icy_interval.unwrap_or(0);
         Self {
             rx: Mutex::new(rx),
@@ -797,35 +1068,44 @@ impl ChannelSource {
             bytes_until_meta,
             current_chunk: None,
             chunk_offset: 0,
+            failure: None,
         }
     }
 
     fn refill_chunk(&mut self) -> IoResult<bool> {
-        if let Some(chunk) = &self.current_chunk {
-            if self.chunk_offset < chunk.len() {
-                return Ok(true);
+        loop {
+            if let Some(chunk) = &self.current_chunk {
+                if self.chunk_offset < chunk.len() {
+                    return Ok(true);
+                }
             }
-        }
 
-        if let Some(chunk) = self.prebuffered_chunks.pop_front() {
-            self.current_chunk = Some(chunk);
-            self.chunk_offset = 0;
-            return Ok(true);
-        }
-
-        let recv = self
-            .rx
-            .lock()
-            .map_err(|_| IoError::new(ErrorKind::Other, "receiver lock poisoned"))?
-            .recv();
-
-        match recv {
-            Ok(bytes) => {
-                self.current_chunk = Some(bytes);
-                self.chunk_offset = 0;
-                Ok(true)
+            if let Some((kind, message)) = &self.failure {
+                return Err(IoError::new(*kind, message.clone()));
             }
-            Err(_) => Ok(false),
+
+            let next = match self.prebuffered_chunks.pop_front() {
+                Some(item) => Some(item),
+                None => self
+                    .rx
+                    .lock()
+                    .map_err(|_| IoError::other("receiver lock poisoned"))?
+                    .recv()
+                    .ok(),
+            };
+
+            match next {
+                // An empty chunk is not the end of the stream; keep going.
+                Some(Ok(bytes)) => {
+                    self.current_chunk = Some(bytes);
+                    self.chunk_offset = 0;
+                }
+                Some(Err(error)) => {
+                    self.failure = Some((error.kind(), error.to_string()));
+                    return Err(error);
+                }
+                None => return Ok(false),
+            }
         }
     }
 
@@ -870,24 +1150,14 @@ impl ChannelSource {
         }
         Ok(())
     }
-}
 
-impl Read for ChannelSource {
-    fn read(&mut self, out: &mut [u8]) -> IoResult<usize> {
-        if out.is_empty() {
-            return Ok(0);
-        }
-
-        let Some(interval) = self.icy_interval else {
-            return self.read_raw(out);
-        };
-
-        if self.bytes_until_meta == 0 {
-            self.bytes_until_meta = interval;
-        }
-
-        let mut written = 0usize;
-        while written < out.len() {
+    /// Reads audio bytes into `out`, skipping metadata blocks. `written` is
+    /// updated as bytes arrive, so a caller still gets them if a later part
+    /// of the read fails.
+    fn read_icy(&mut self, out: &mut [u8], interval: usize, written: &mut usize) -> IoResult<()> {
+        // bytes_until_meta == 0 means a metadata block comes next, even when
+        // the previous read stopped exactly at the boundary.
+        while *written < out.len() {
             if self.bytes_until_meta == 0 {
                 let mut length_byte = [0u8; 1];
                 match self.read_raw_exact(&mut length_byte) {
@@ -904,16 +1174,36 @@ impl Read for ChannelSource {
                 continue;
             }
 
-            let can_read = (out.len() - written).min(self.bytes_until_meta);
-            let n = self.read_raw(&mut out[written..written + can_read])?;
+            let can_read = (out.len() - *written).min(self.bytes_until_meta);
+            let n = self.read_raw(&mut out[*written..*written + can_read])?;
             if n == 0 {
                 break;
             }
-            written += n;
+            *written += n;
             self.bytes_until_meta -= n;
         }
 
-        Ok(written)
+        Ok(())
+    }
+}
+
+impl Read for ChannelSource {
+    fn read(&mut self, out: &mut [u8]) -> IoResult<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+
+        let Some(interval) = self.icy_interval else {
+            return self.read_raw(out);
+        };
+
+        // A failure after some audio was read is reported by the next read:
+        // network failures are sticky, and the end of the stream stays ended.
+        let mut written = 0usize;
+        match self.read_icy(out, interval, &mut written) {
+            Err(error) if written == 0 => Err(error),
+            _ => Ok(written),
+        }
     }
 }
 
@@ -937,22 +1227,28 @@ impl MediaSource for ChannelSource {
 }
 
 fn prebuffer_stream(
-    rx: &Receiver<Bytes>,
+    session: Session,
+    rx: &Receiver<IoResult<Bytes>>,
     target_bytes: usize,
     max_wait: Duration,
-) -> VecDeque<Bytes> {
+) -> VecDeque<IoResult<Bytes>> {
     let mut total = 0usize;
     let mut chunks = VecDeque::new();
     let started = Instant::now();
 
-    while PLAYING.load(Ordering::SeqCst) && total < target_bytes && started.elapsed() < max_wait {
+    while session.is_active() && total < target_bytes && started.elapsed() < max_wait {
         let remaining = max_wait.saturating_sub(started.elapsed());
         let wait = remaining.min(Duration::from_millis(250));
 
         match rx.recv_timeout(wait) {
-            Ok(chunk) => {
+            Ok(Ok(chunk)) => {
                 total += chunk.len();
-                chunks.push_back(chunk);
+                chunks.push_back(Ok(chunk));
+            }
+            Ok(Err(error)) => {
+                // Nothing follows a failure; the reader reports it in order.
+                chunks.push_back(Err(error));
+                break;
             }
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => break,
@@ -965,6 +1261,78 @@ fn prebuffer_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+
+    const SINE_MP3: &[u8] = include_bytes!("../tests/fixtures/sine-1s.mp3");
+
+    /// The playback state is process-global, so tests that read or write it
+    /// take this lock instead of relying on `--test-threads=1`.
+    static GLOBAL_STATE: Mutex<()> = Mutex::new(());
+
+    fn lock_global_state() -> MutexGuard<'static, ()> {
+        GLOBAL_STATE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Starts a session without a playback thread. Call with the global state
+    /// lock held, and `end_test_session` when done.
+    fn begin_test_session() -> Session {
+        PLAYING.store(false, Ordering::SeqCst);
+        Session::begin().expect("no session is playing")
+    }
+
+    fn end_test_session() {
+        PLAYING.store(false, Ordering::SeqCst);
+        set_state(PlaybackState::Stopped);
+        clear_error();
+    }
+
+    fn source_from_chunks(
+        chunks: &[&[u8]],
+        icy_interval: Option<usize>,
+        prebuffered: usize,
+    ) -> ChannelSource {
+        let (tx, rx) = mpsc::sync_channel(chunks.len() + 1);
+        let mut prebuffer = VecDeque::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let chunk = Ok(Bytes::copy_from_slice(chunk));
+            if index < prebuffered {
+                prebuffer.push_back(chunk);
+            } else {
+                tx.send(chunk).expect("send chunk");
+            }
+        }
+        drop(tx);
+        ChannelSource::new(rx, icy_interval, prebuffer)
+    }
+
+    fn read_in_steps(source: &mut ChannelSource, step: usize) -> Vec<u8> {
+        let mut output = Vec::new();
+        let mut buffer = vec![0u8; step];
+        loop {
+            let n = source.read(&mut buffer).expect("read stream");
+            if n == 0 {
+                return output;
+            }
+            output.extend_from_slice(&buffer[..n]);
+        }
+    }
+
+    /// Builds an ICY wire stream from `audio`: a metadata block after every
+    /// `interval` audio bytes, with lengths cycling through 0, 1, 2 and 3
+    /// blocks of 16 bytes.
+    fn icy_wire(audio: &[u8], interval: usize) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for (index, block) in audio.chunks(interval).enumerate() {
+            wire.extend_from_slice(block);
+            if block.len() == interval {
+                let blocks = (index % 4) as u8;
+                wire.push(blocks);
+                wire.extend(std::iter::repeat_n(b'#', usize::from(blocks) * 16));
+            }
+        }
+        wire
+    }
 
     #[test]
     fn detects_aac_from_content_type() {
@@ -1014,14 +1382,24 @@ mod tests {
     }
 
     #[test]
+    fn remix_channels_sends_mono_to_both_front_speakers() {
+        assert_eq!(
+            remix_channels(&[0.5], 1, 6),
+            vec![0.5, 0.5, 0.0, 0.0, 0.0, 0.0]
+        );
+        assert_eq!(remix_channels(&[0.5], 1, 1), vec![0.5]);
+    }
+
+    #[test]
     fn channel_source_strips_icy_metadata() {
         let (tx, rx) = mpsc::sync_channel(4);
-        tx.send(Bytes::from_static(b"ABCD")).expect("send audio");
-        tx.send(Bytes::from_static(b"\x01"))
+        tx.send(Ok(Bytes::from_static(b"ABCD")))
+            .expect("send audio");
+        tx.send(Ok(Bytes::from_static(b"\x01")))
             .expect("send metadata length");
-        tx.send(Bytes::from(vec![b'x'; 16]))
+        tx.send(Ok(Bytes::from(vec![b'x'; 16])))
             .expect("send metadata payload");
-        tx.send(Bytes::from_static(b"EFGH"))
+        tx.send(Ok(Bytes::from_static(b"EFGH")))
             .expect("send tail audio");
         drop(tx);
 
@@ -1032,23 +1410,171 @@ mod tests {
     }
 
     #[test]
-    fn prebuffer_stream_collects_until_target() {
-        let was_playing = PLAYING.swap(true, Ordering::SeqCst);
+    fn channel_source_strips_icy_metadata_when_a_read_ends_on_the_boundary() {
+        let mut wire = b"ABCD".to_vec();
+        wire.push(1);
+        wire.extend([b'x'; 16]);
+        wire.extend(b"EFGH");
+
+        let mut source = source_from_chunks(&[&wire], Some(4), 0);
+        assert_eq!(read_in_steps(&mut source, 4), b"ABCDEFGH");
+    }
+
+    #[test]
+    fn channel_source_icy_output_does_not_depend_on_chunk_or_read_sizes() {
+        let audio: Vec<u8> = (0..300u32).map(|i| (i * 7 % 251) as u8).collect();
+        for interval in [1usize, 2, 3, 4, 7, 16, 64, 299, 300, 301] {
+            let wire = icy_wire(&audio, interval);
+            for chunk_size in [1usize, 2, 3, 4, 5, 8, 13, 17, 64, wire.len()] {
+                let chunks: Vec<&[u8]> = wire.chunks(chunk_size).collect();
+                for read_size in (1usize..=33).chain([interval, interval + 1, 4096]) {
+                    let prebuffered = read_size % 3;
+                    let mut source = source_from_chunks(&chunks, Some(interval), prebuffered);
+                    assert_eq!(
+                        read_in_steps(&mut source, read_size),
+                        audio,
+                        "interval {interval}, chunk size {chunk_size}, read size {read_size}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn channel_source_icy_output_is_clean_through_symphonia_reads() {
+        // Real metaint values with TCP-sized chunks, read the way the
+        // decoder reads them.
+        let audio: Vec<u8> = (0..256 * 1024u32).map(|i| (i % 251) as u8).collect();
+        for interval in [8192usize, 16000, 16384] {
+            let wire = icy_wire(&audio, interval);
+            let chunks: Vec<&[u8]> = wire.chunks(1460).collect();
+            let source = source_from_chunks(&chunks, Some(interval), 0);
+            let mut mss = MediaSourceStream::new(Box::new(source), Default::default());
+            let mut output = Vec::new();
+            mss.read_to_end(&mut output).expect("read stream");
+            assert!(output == audio, "metaint {interval}: audio corrupted");
+        }
+    }
+
+    #[test]
+    fn icy_metaint_zero_means_no_metadata() {
+        assert_eq!(parse_icy_metaint(Some("0")), None);
+        assert_eq!(parse_icy_metaint(Some("16000")), Some(16000));
+        assert_eq!(parse_icy_metaint(Some(" 8192 ")), Some(8192));
+        assert_eq!(parse_icy_metaint(Some("not a number")), None);
+        assert_eq!(parse_icy_metaint(None), None);
+
+        let mut source = source_from_chunks(&[b"\x00\x00\x00AUDIO"], Some(0), 0);
+        assert_eq!(read_in_steps(&mut source, 4096), b"\x00\x00\x00AUDIO");
+    }
+
+    #[test]
+    fn channel_source_reports_network_failure_after_buffered_audio() {
         let (tx, rx) = mpsc::sync_channel(4);
-        tx.send(Bytes::from_static(b"abc")).expect("send first");
-        tx.send(Bytes::from_static(b"def")).expect("send second");
+        tx.send(Ok(Bytes::from_static(b"ABCD")))
+            .expect("send audio");
+        tx.send(Err(IoError::other("connection reset")))
+            .expect("send failure");
         drop(tx);
 
-        let chunks = prebuffer_stream(&rx, 5, Duration::from_millis(100));
-        PLAYING.store(was_playing, Ordering::SeqCst);
+        let mut source = ChannelSource::new(rx, None, VecDeque::new());
+        let mut buffer = [0u8; 16];
+        assert_eq!(source.read(&mut buffer).expect("buffered audio"), 4);
+        for _ in 0..2 {
+            let error = source.read(&mut buffer).expect_err("failure is sticky");
+            assert_eq!(error.kind(), ErrorKind::Other);
+        }
+    }
+
+    #[test]
+    fn channel_source_skips_empty_chunks() {
+        let mut source = source_from_chunks(&[b"AB", b"", b"CD"], None, 0);
+        assert_eq!(read_in_steps(&mut source, 16), b"ABCD");
+    }
+
+    #[test]
+    fn fill_output_carries_partial_buffers_across_callbacks() {
+        let mut queue: VecDeque<Vec<f32>> = (0..3)
+            .map(|buffer| (0..1000).map(|i| (buffer * 1000 + i) as f32).collect())
+            .collect();
+        let mut current = Vec::new();
+        let mut current_idx = 0;
+        let mut played = Vec::new();
+        let mut output = vec![0.0f32; 512];
+        let mut consumed_total = 0;
+
+        // 3000 samples fill five 512-sample callbacks and part of a sixth.
+        for callback in 0..6 {
+            let (consumed, underrun) =
+                fill_output(&mut output, &mut current, &mut current_idx, 1.0, || {
+                    queue.pop_front()
+                });
+            consumed_total += consumed;
+            assert_eq!(underrun, callback == 5, "callback {callback}");
+            played.extend_from_slice(&output);
+        }
+
+        assert_eq!(consumed_total, 3000);
+        assert!(played[3000..].iter().all(|&sample| sample == 0.0));
+        let expected: Vec<f32> = (0..3000).map(|i| i as f32).collect();
+        assert_eq!(&played[..3000], &expected[..]);
+    }
+
+    #[test]
+    fn f32le_reader_keeps_samples_split_across_reads() {
+        let samples = [0.5f32, -0.5, 0.25, -0.25];
+        let pcm: Vec<u8> = samples.iter().flat_map(|s| s.to_le_bytes()).collect();
+
+        let mut reader = F32leReader::default();
+        let mut decoded = reader.decode(&pcm[..6]);
+        decoded.extend(reader.decode(&pcm[6..]));
+        assert_eq!(decoded, samples);
+
+        let mut reader = F32leReader::default();
+        let decoded: Vec<f32> = pcm.iter().flat_map(|b| reader.decode(&[*b])).collect();
+        assert_eq!(decoded, samples);
+    }
+
+    #[test]
+    fn latency_uses_the_exact_sample_rate() {
+        let _guard = lock_global_state();
+        let buffered_before = BUFFERED_SAMPLES.swap(11025, Ordering::SeqCst);
+        update_latency(11025, 1);
+        assert_eq!(LATENCY_MS.load(Ordering::SeqCst), 1000);
+
+        BUFFERED_SAMPLES.store(800, Ordering::SeqCst);
+        update_latency(800, 1);
+        assert_eq!(LATENCY_MS.load(Ordering::SeqCst), 1000);
+
+        update_latency(0, 2);
+        assert_eq!(LATENCY_MS.load(Ordering::SeqCst), 0);
+        BUFFERED_SAMPLES.store(buffered_before, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn prebuffer_stream_collects_until_target() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(Ok(Bytes::from_static(b"abc"))).expect("send first");
+        tx.send(Ok(Bytes::from_static(b"def")))
+            .expect("send second");
+        drop(tx);
+
+        let chunks = prebuffer_stream(session, &rx, 5, Duration::from_millis(100));
+        end_test_session();
 
         assert_eq!(chunks.len(), 2);
-        let total: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+        let total: usize = chunks
+            .iter()
+            .map(|chunk| chunk.as_ref().map_or(0, Bytes::len))
+            .sum();
         assert!(total >= 5);
     }
 
     #[test]
     fn trim_queued_frames_updates_buffer_telemetry() {
+        let _guard = lock_global_state();
         let queued_before = QUEUED_BUFFERS.swap(2, Ordering::SeqCst);
         let buffered_before = BUFFERED_SAMPLES.swap(10, Ordering::SeqCst);
 
@@ -1065,6 +1591,7 @@ mod tests {
 
     #[test]
     fn stop_requested_depends_on_stopping_state() {
+        let _guard = lock_global_state();
         let was_playing = PLAYING.swap(false, Ordering::SeqCst);
         let state_before = state();
 
@@ -1080,6 +1607,7 @@ mod tests {
 
     #[test]
     fn stop_does_not_overwrite_non_playing_state() {
+        let _guard = lock_global_state();
         let was_playing = PLAYING.swap(false, Ordering::SeqCst);
         let state_before = state();
 
@@ -1089,5 +1617,105 @@ mod tests {
 
         PLAYING.store(was_playing, Ordering::SeqCst);
         set_state(state_before);
+    }
+
+    #[test]
+    fn superseded_session_cannot_touch_the_new_session() {
+        let _guard = lock_global_state();
+        let old = begin_test_session();
+        assert_eq!(cascadia_audio_stop(), 1);
+        let new = Session::begin().expect("restart after stop");
+
+        assert!(!old.is_active());
+        assert!(old.stop_requested());
+        assert!(new.is_active());
+
+        old.set_state(PlaybackState::Reconnecting);
+        old.finish(Err(anyhow!("old session failed")));
+        assert_eq!(state(), PlaybackState::Starting);
+        assert_eq!(cascadia_audio_is_playing(), 1);
+        assert!(LAST_ERROR.lock().expect("error lock").is_empty());
+
+        new.finish(Ok(()));
+        assert_eq!(state(), PlaybackState::Stopped);
+        assert_eq!(cascadia_audio_is_playing(), 0);
+        end_test_session();
+    }
+
+    /// Serves `body` once over HTTP with a `Content-Length` of
+    /// `content_length`, then closes the connection. A length larger than the
+    /// body is a connection dropped mid-stream.
+    fn serve_once(body: &'static [u8], content_length: usize) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("server address");
+        std::thread::spawn(move || {
+            let (mut socket, _): (TcpStream, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request);
+            let header = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: {content_length}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(header.as_bytes());
+            let _ = socket.write_all(body);
+            let _ = socket.flush();
+        });
+        format!("http://{address}/stream.mp3")
+    }
+
+    /// Runs the MP3/OGG pipeline up to the output device against `url`.
+    /// Returns the decode result and the number of decoded buffers.
+    fn decode_http_stream(session: Session, url: &str) -> (Result<()>, usize) {
+        let stream = RUNTIME
+            .block_on(open_http_stream(url))
+            .expect("open stream");
+        let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
+        let (ring_tx, ring_rx) = mpsc::sync_channel(4096);
+        let result = open_symphonia_decoder(
+            session,
+            rx,
+            stream.content_type.as_deref(),
+            stream.icy_interval,
+        )
+        .and_then(|mut track| {
+            decode_loop(
+                session,
+                &mut *track.format,
+                &mut *track.decoder,
+                ring_tx,
+                track.track_id,
+                2,
+            )
+        });
+        let _ = RUNTIME.block_on(producer);
+        (result, ring_rx.try_iter().count())
+    }
+
+    #[test]
+    fn decode_succeeds_when_the_stream_ends_normally() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let url = serve_once(SINE_MP3, SINE_MP3.len());
+        let (result, buffers) = decode_http_stream(session, &url);
+        end_test_session();
+
+        result.expect("complete stream decodes");
+        assert!(buffers > 20, "decoded only {buffers} buffers");
+    }
+
+    #[test]
+    fn decode_fails_when_the_connection_drops_mid_stream() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        // Promise twice the bytes that are sent, so the body ends early.
+        let url = serve_once(SINE_MP3, SINE_MP3.len() * 2);
+        let (result, buffers) = decode_http_stream(session, &url);
+        end_test_session();
+
+        let error = result.expect_err("a dropped connection is not the end of the stream");
+        assert!(
+            error.to_string().contains("stream read failed"),
+            "unexpected error: {error}"
+        );
+        assert!(buffers > 20, "decoded only {buffers} buffers");
     }
 }
