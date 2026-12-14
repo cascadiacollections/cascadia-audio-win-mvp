@@ -1,0 +1,38 @@
+# cargo-deny policy for the playback crate. CI runs `cargo deny check`.
+
+[advisories]
+# Yanked crates are unmaintained snapshots; fail the build if one lands.
+yanked = "deny"
+ignore = []
+
+[licenses]
+confidence-threshold = 0.8
+allow = [
+    "Apache-2.0",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    "MPL-2.0",
+    "CDLA-Permissive-2.0",
+]
+# This MVP is not published and has no SPDX license of its own.
+# Dependency licenses are still checked.
+[licenses.private]
+ignore = true
+
+[bans]
+# Warn rather than deny. cpal 0.18 pulls jni-sys 0.3 and 0.4 (and thiserror 1
+# and 2) through ndk and jni, and syn 2 and syn 3 come from different
+# proc-macros. Removing the duplicates needs newer upstream crates.
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

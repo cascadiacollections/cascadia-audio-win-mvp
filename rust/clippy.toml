@@ -1,0 +1,5 @@
+# Restriction lints stay on for the library. Tests use expect/panic as assertions.
+allow-expect-in-tests = true
+allow-unwrap-in-tests = true
+allow-panic-in-tests = true
+allow-dbg-in-tests = true
