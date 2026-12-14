@@ -43,6 +43,8 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Compile benchmarks
+        run: cargo bench --no-run
 
   cargo-deny:
     runs-on: ubuntu-latest
