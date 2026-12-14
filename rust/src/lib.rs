@@ -245,7 +245,21 @@ fn update_latency(sample_rate: u32, channels: usize) {
 
 static BUFFERED_SAMPLES: AtomicU64 = AtomicU64::new(0);
 
+/// Subtracts `count` from `counter`, stopping at zero.
+///
+/// The floor matters when [`Session::begin`] resets the counters while an
+/// earlier session's callback is still subtracting what it played. A chunk
+/// the callback can see has always been counted already (see
+/// `PcmProducer::push_piece`), so within one session the floor is never hit.
+///
+/// Lock-free but not wait-free: the compare-exchange retries when the
+/// producer's increment, a session reset, or a spurious failure lands
+/// between the load and the exchange. Each retry means another thread made
+/// progress, and the producer adds at most once per chunk.
 fn saturating_sub_atomic(counter: &AtomicU64, count: u64) {
+    if count == 0 {
+        return;
+    }
     let mut current = counter.load(Ordering::Relaxed);
     while let Err(actual) = counter.compare_exchange_weak(
         current,
@@ -275,6 +289,10 @@ fn stop_requested() -> bool {
 /// length record honest and lets the ring always accept a chunk while the
 /// prebuffer target has not been reached.
 const MAX_PCM_PUSH: usize = 16_384;
+
+/// Chunk length records the ring holds. A producer that gets this many
+/// chunks ahead of the callback waits for a free record.
+const LENGTH_RECORDS: usize = 4096;
 
 /// What one output callback did with the ring.
 pub struct CallbackFill {
@@ -323,7 +341,7 @@ fn pcm_queue(prebuffer_samples: usize) -> (PcmProducer, PcmConsumer) {
 pub fn pcm_queue_with_capacity(samples: usize) -> (PcmProducer, PcmConsumer) {
     let samples = samples.max(2);
     let (sample_producer, sample_consumer) = rtrb::RingBuffer::new(samples);
-    let (length_producer, length_consumer) = rtrb::RingBuffer::new(4096);
+    let (length_producer, length_consumer) = rtrb::RingBuffer::new(LENGTH_RECORDS);
     let finished = Arc::new(AtomicBool::new(false));
     (
         PcmProducer {
@@ -346,7 +364,9 @@ impl PcmProducer {
     /// Returns false when `active` is false or the consumer has been dropped,
     /// including halfway through a chunk. A chunk length is published only
     /// after that piece is fully copied, so the callback does not play a
-    /// partial piece. Each published piece updates the playback counters.
+    /// partial piece. Each piece is added to the playback counters before its
+    /// length is published, so the callback never subtracts a piece that has
+    /// not been counted.
     pub fn push(&mut self, samples: &[f32], mut active: impl FnMut() -> bool) -> bool {
         if samples.is_empty() {
             return true;
@@ -379,13 +399,52 @@ impl PcmProducer {
             if !active() || self.lengths.is_abandoned() {
                 return false;
             }
-            if self.lengths.push(len).is_ok() {
+            // Reserve the record first and count the chunk before committing
+            // it. Once the record is committed the callback can consume the
+            // chunk and subtract it at once; counted any later, the
+            // subtraction would saturate at zero and the late increment
+            // would stay behind as phantom buffered audio. A reservation
+            // that fails, or a push stopped before this point, counts
+            // nothing, and nothing after the reservation can fail.
+            //
+            // Relaxed is enough. `commit_all` stores the ring's write
+            // position with Release, and the callback loads it with Acquire
+            // before it can see this record, so these increments happen
+            // before its decrements. Coherence then makes each decrement
+            // read a value that already includes them.
+            if let Ok(mut record) = self.lengths.write_chunk(1) {
                 BUFFERED_SAMPLES.fetch_add(samples.len() as u64, Ordering::Relaxed);
                 QUEUED_BUFFERS.fetch_add(1, Ordering::Relaxed);
+                let (slot, _) = record.as_mut_slices();
+                slot.fill(len);
+                record.commit_all();
+                length_published();
                 return true;
             }
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+}
+
+/// Called on the producer's thread right after a chunk's length record
+/// becomes visible to the consumer. Tests use it to run the callback at that
+/// exact point; elsewhere it is nothing.
+#[cfg(not(test))]
+#[inline(always)]
+fn length_published() {}
+
+#[cfg(test)]
+thread_local! {
+    static ON_LENGTH_PUBLISHED: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn length_published() {
+    let hook = ON_LENGTH_PUBLISHED.with_borrow_mut(Option::take);
+    if let Some(mut hook) = hook {
+        hook();
+        ON_LENGTH_PUBLISHED.with_borrow_mut(|slot| *slot = Some(hook));
     }
 }
 
@@ -461,6 +520,28 @@ impl PcmConsumer {
             gap: false,
             drained: false,
         }
+    }
+
+    /// One output callback: [`Self::copy_into`], then the playback telemetry
+    /// for what it took (underruns, buffered samples, queued chunks, latency).
+    ///
+    /// Both output streams call this, so the telemetry work is the same on
+    /// either path. Does not allocate, lock, or panic.
+    pub fn fill_output(
+        &mut self,
+        output: &mut [f32],
+        volume: f32,
+        sample_rate: u32,
+        channels: usize,
+    ) -> CallbackFill {
+        let fill = self.copy_into(output, volume);
+        if fill.gap {
+            UNDERRUNS.fetch_add(1, Ordering::Relaxed);
+        }
+        consume_queued_buffers(fill.chunks);
+        consume_buffered_samples(fill.samples);
+        update_latency(sample_rate, channels);
+        fill
     }
 
     /// How many chunk lengths are sitting in the ring.
@@ -1115,16 +1196,10 @@ fn decode_and_play(
             }
 
             let volume = f32::from_bits(VOLUME_BITS.load(Ordering::Relaxed));
-            let fill = pcm_rx.copy_into(output, volume);
-            if fill.gap {
-                UNDERRUNS.fetch_add(1, Ordering::Relaxed);
-            }
+            let fill = pcm_rx.fill_output(output, volume, output_sample_rate, output_channels);
             if fill.drained {
                 drained_in_callback.store(true, Ordering::SeqCst);
             }
-            consume_queued_buffers(fill.chunks);
-            consume_buffered_samples(fill.samples);
-            update_latency(output_sample_rate, output_channels);
         },
         move |_err| {},
         None,
@@ -1466,13 +1541,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
             }
 
             let volume = f32::from_bits(VOLUME_BITS.load(Ordering::Relaxed));
-            let fill = pcm_rx.copy_into(output, volume);
-            if fill.gap {
-                UNDERRUNS.fetch_add(1, Ordering::Relaxed);
-            }
-            consume_queued_buffers(fill.chunks);
-            consume_buffered_samples(fill.samples);
-            update_latency(output_sample_rate, output_channels);
+            pcm_rx.fill_output(output, volume, output_sample_rate, output_channels);
         },
         move |_err| {},
         None,
@@ -1825,8 +1894,10 @@ fn prebuffer_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
+    use std::rc::Rc;
 
     const SINE_MP3: &[u8] = include_bytes!("../tests/fixtures/sine-1s.mp3");
 
@@ -2333,6 +2404,274 @@ mod tests {
             .map(|chunk| chunk.as_ref().map_or(0, Bytes::len))
             .sum();
         assert!(total >= 5);
+    }
+
+    fn queue_counters() -> (u64, u64) {
+        (
+            BUFFERED_SAMPLES.load(Ordering::SeqCst),
+            QUEUED_BUFFERS.load(Ordering::SeqCst),
+        )
+    }
+
+    fn set_queue_counters(buffered_samples: u64, queued_buffers: u64) {
+        BUFFERED_SAMPLES.store(buffered_samples, Ordering::SeqCst);
+        QUEUED_BUFFERS.store(queued_buffers, Ordering::SeqCst);
+    }
+
+    /// Runs `hook` on the producer's thread each time a chunk's length is
+    /// published, until the returned guard is dropped.
+    fn on_length_published(hook: impl FnMut() + 'static) -> impl Drop {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                ON_LENGTH_PUBLISHED.with_borrow_mut(|slot| *slot = None);
+            }
+        }
+        ON_LENGTH_PUBLISHED.with_borrow_mut(|slot| *slot = Some(Box::new(hook)));
+        Clear
+    }
+
+    /// Plays callbacks of `frame` samples until the producer has finished and
+    /// the ring is empty, and returns every sample played.
+    fn drain(consumer: &mut PcmConsumer, frame: usize) -> Vec<f32> {
+        let mut played = Vec::new();
+        let mut output = vec![0.0f32; frame];
+        loop {
+            let fill = consumer.fill_output(&mut output, 1.0, 48_000, 2);
+            played.extend_from_slice(&output[..fill.samples as usize]);
+            if fill.drained {
+                return played;
+            }
+            if fill.samples == 0 {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// The counter-publication race: the callback runs on the producer's
+    /// thread at the instant the chunk's length becomes visible, before
+    /// `push` returns. Everything it takes must already be counted, or the
+    /// decrement saturates at zero and the late increment is never undone.
+    #[test]
+    fn a_chunk_is_counted_before_the_callback_can_take_it() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        set_queue_counters(0, 0);
+        let (mut producer, consumer) = pcm_queue_with_capacity(4096);
+        let consumer = Rc::new(RefCell::new(consumer));
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        let _hook = {
+            let consumer = Rc::clone(&consumer);
+            let seen = Rc::clone(&seen);
+            on_length_published(move || {
+                let counted = queue_counters();
+                let mut output = [0.0f32; 4096];
+                let fill = consumer
+                    .borrow_mut()
+                    .fill_output(&mut output, 1.0, 48_000, 2);
+                seen.borrow_mut().push((counted, fill.samples, fill.chunks));
+            })
+        };
+
+        assert!(producer.push(&[0.5; 1000], || true));
+
+        assert_eq!(
+            *seen.borrow(),
+            [((1000, 1), 1000, 1)],
+            "the callback took a chunk before it was counted"
+        );
+        assert_eq!(
+            queue_counters(),
+            (0, 0),
+            "phantom buffered audio after a full drain"
+        );
+    }
+
+    #[test]
+    fn partial_reads_release_exactly_what_each_callback_took() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        set_queue_counters(0, 0);
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(4096);
+        let samples: Vec<f32> = (0..1500).map(|i| i as f32).collect();
+        assert!(producer.push(&samples[..1000], || true));
+        assert!(producer.push(&samples[1000..], || true));
+        assert_eq!(queue_counters(), (1500, 2));
+
+        // 300 samples a callback. The first chunk ends inside the fourth
+        // callback and the second at the end of the fifth.
+        let mut played = Vec::new();
+        let mut output = [0.0f32; 300];
+        for after in [(1200, 2), (900, 2), (600, 2), (300, 1), (0, 0)] {
+            let fill = consumer.fill_output(&mut output, 1.0, 48_000, 2);
+            assert_eq!(fill.samples, 300);
+            played.extend_from_slice(&output);
+            assert_eq!(queue_counters(), after);
+        }
+        assert_eq!(played, samples);
+    }
+
+    #[test]
+    fn a_full_drain_leaves_nothing_buffered_or_queued() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        set_queue_counters(0, 0);
+        // Split into three pieces by `push`.
+        let total = MAX_PCM_PUSH * 2 + 1000;
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(total);
+        let samples: Vec<f32> = (0..total).map(|i| i as f32).collect();
+        assert!(producer.push(&samples, || true));
+        assert_eq!(queue_counters(), (total as u64, 3));
+        drop(producer);
+
+        assert_eq!(drain(&mut consumer, 960), samples);
+        assert_eq!(queue_counters(), (0, 0));
+        let fill = consumer.fill_output(&mut [0.0; 960], 1.0, 48_000, 2);
+        assert!(fill.drained);
+        assert_eq!(queue_counters(), (0, 0));
+    }
+
+    #[test]
+    fn a_push_cancelled_on_a_full_length_ring_counts_nothing() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        set_queue_counters(0, 0);
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(LENGTH_RECORDS + 64);
+        for i in 0..LENGTH_RECORDS {
+            assert!(producer.push(&[i as f32], || true));
+        }
+        let records = LENGTH_RECORDS as u64;
+        assert_eq!(queue_counters(), (records, records));
+
+        // The samples fit but the length record does not, so the push waits
+        // for a record until the session stops.
+        let mut calls = 0;
+        let pushed = producer.push(&[-1.0; 8], || {
+            calls += 1;
+            calls < 4
+        });
+        assert!(!pushed);
+        assert_eq!(
+            queue_counters(),
+            (records, records),
+            "a cancelled push was counted"
+        );
+
+        drop(producer);
+        let expected: Vec<f32> = (0..LENGTH_RECORDS).map(|i| i as f32).collect();
+        assert_eq!(drain(&mut consumer, 512), expected);
+        assert_eq!(queue_counters(), (0, 0));
+    }
+
+    #[test]
+    fn concurrent_push_and_drain_wraps_both_rings_and_reconciles_the_counters() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        set_queue_counters(0, 0);
+        // An odd capacity, and three times as many chunks as there are length
+        // records, so both rings wrap many times at varying offsets.
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(257);
+        let sizes: Vec<usize> = (0..3 * LENGTH_RECORDS).map(|i| 1 + (i * 37) % 97).collect();
+        let total: usize = sizes.iter().sum();
+        let producer_thread = std::thread::spawn(move || {
+            let mut next = 0usize;
+            for size in sizes {
+                let chunk: Vec<f32> = (next..next + size).map(|v| v as f32).collect();
+                assert!(producer.push(&chunk, || true));
+                next += size;
+            }
+        });
+
+        let played = drain(&mut consumer, 128);
+        producer_thread.join().expect("producer thread");
+
+        let expected: Vec<f32> = (0..total).map(|v| v as f32).collect();
+        assert_eq!(played, expected);
+        // Every increment is matched by a decrement, so a saturated decrement
+        // anywhere in the run would leave a remainder here.
+        assert_eq!(queue_counters(), (0, 0));
+    }
+
+    #[test]
+    fn dropping_the_consumer_unblocks_the_producer_without_counting_its_chunk() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        set_queue_counters(0, 0);
+        let (mut producer, consumer) = pcm_queue_with_capacity(64);
+        assert!(producer.push(&[1.0; 64], || true));
+        assert_eq!(queue_counters(), (64, 1));
+
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let producer_thread = std::thread::spawn(move || {
+            let mut calls = 0;
+            producer.push(&[2.0; 32], move || {
+                calls += 1;
+                // The second look means the first found the ring full.
+                if calls == 2 {
+                    let _ = waiting_tx.send(());
+                }
+                true
+            })
+        });
+        waiting_rx.recv().expect("producer waits on the full ring");
+        drop(consumer);
+
+        assert!(!producer_thread.join().expect("producer thread"));
+        assert_eq!(queue_counters(), (64, 1), "an abandoned push was counted");
+    }
+
+    #[test]
+    fn stopping_mid_push_counts_only_the_pieces_already_published() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        set_queue_counters(0, 0);
+        // Two pieces fit. The third finds the ring full and the session stops.
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(MAX_PCM_PUSH * 2 + 5);
+        let samples: Vec<f32> = (0..MAX_PCM_PUSH * 3).map(|i| i as f32).collect();
+        let mut calls = 0;
+        let pushed = producer.push(&samples, || {
+            calls += 1;
+            calls <= 8
+        });
+        assert!(!pushed);
+        assert_eq!(queue_counters(), ((MAX_PCM_PUSH * 2) as u64, 2));
+
+        drop(producer);
+        assert_eq!(drain(&mut consumer, 960), samples[..MAX_PCM_PUSH * 2]);
+        assert_eq!(queue_counters(), (0, 0));
+    }
+
+    #[test]
+    fn a_new_session_starts_with_empty_queue_counters() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        set_queue_counters(0, 0);
+        // The old session stops with audio still queued and its ring dropped.
+        let (mut producer, consumer) = pcm_queue_with_capacity(128);
+        assert!(producer.push(&[1.0; 100], || true));
+        drop(consumer);
+        drop(producer);
+        assert_eq!(queue_counters(), (100, 1));
+
+        let _session = begin_test_session();
+        assert_eq!(queue_counters(), (0, 0));
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(128);
+        assert!(producer.push(&[1.0; 100], || true));
+        drop(producer);
+        assert_eq!(drain(&mut consumer, 64).len(), 100);
+        assert_eq!(queue_counters(), (0, 0));
+        end_test_session();
+    }
+
+    #[test]
+    fn saturating_sub_atomic_clamps_at_zero_and_ignores_zero() {
+        let counter = AtomicU64::new(5);
+        saturating_sub_atomic(&counter, 0);
+        assert_eq!(counter.load(Ordering::SeqCst), 5);
+        saturating_sub_atomic(&counter, 3);
+        assert_eq!(counter.load(Ordering::SeqCst), 2);
+        saturating_sub_atomic(&counter, 7);
+        assert_eq!(counter.load(Ordering::SeqCst), 0);
     }
 
     fn restore_queue_counters() -> impl Drop {
