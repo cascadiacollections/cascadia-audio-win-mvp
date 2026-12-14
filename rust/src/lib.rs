@@ -2,10 +2,11 @@ use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::io::{BufReader, Error as IoError, ErrorKind, Read, Result as IoResult, Seek, SeekFrom};
 use std::os::raw::c_char;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -49,6 +50,11 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Serialises start, stop, session state writes and session teardown.
 static SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+/// Test-only: the next `stream_and_play` panics once. Unit tests use this to
+/// prove a panic in the session thread still clears `PLAYING`.
+#[cfg(test)]
+static INJECT_SESSION_PANIC: AtomicBool = AtomicBool::new(false);
 
 /// Frames per output callback requested from the device.
 const OUTPUT_BUFFER_FRAMES: u32 = 8192;
@@ -250,8 +256,16 @@ pub unsafe extern "C" fn cascadia_audio_start(url: *const c_char) -> i32 {
     };
 
     std::thread::spawn(move || {
-        let result = RUNTIME.block_on(stream_and_play(session, url));
-        session.finish(result);
+        // `finish` must run even if playback panics, or `PLAYING` stays set.
+        // Catch the panic on this thread so it cannot unwind across the
+        // `extern "C"` boundary.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            RUNTIME.block_on(stream_and_play(session, url))
+        }));
+        session.finish(match result {
+            Ok(result) => result,
+            Err(payload) => Err(anyhow!("playback panicked: {}", panic_message(&payload))),
+        });
     });
 
     1
@@ -362,7 +376,25 @@ pub unsafe extern "C" fn cascadia_audio_debug_telemetry(
 
 const MAX_RECONNECT_ATTEMPTS: usize = 3;
 
+fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    // Coercing `&Box<dyn Any>` to `&(dyn Any + Send)` unsizes the box, so the
+    // downcast would miss a `&str` or `String` payload. Deref first.
+    let payload: &(dyn std::any::Any + Send) = &**payload;
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_owned()
+    }
+}
+
 async fn stream_and_play(session: Session, url: String) -> Result<()> {
+    #[cfg(test)]
+    if INJECT_SESSION_PANIC.swap(false, Ordering::SeqCst) {
+        panic!("injected session panic");
+    }
+
     let mut attempts = 0usize;
     loop {
         if !session.is_active() {
@@ -769,6 +801,36 @@ impl F32leReader {
     }
 }
 
+/// Owns an ffmpeg child and the threads reading its stdout and stderr.
+///
+/// On drop the child is killed (an already-exited child is not an error),
+/// waited on so it is reaped, and the reader threads are joined. Every exit
+/// from `decode_aac_ffmpeg`, including `?` after the process is spawned,
+/// therefore cleans up.
+struct FfmpegGuard {
+    child: Child,
+    threads: Vec<JoinHandle<Result<()>>>,
+}
+
+impl FfmpegGuard {
+    fn try_wait(&mut self) -> IoResult<Option<std::process::ExitStatus>> {
+        self.child.try_wait()
+    }
+}
+
+impl Drop for FfmpegGuard {
+    fn drop(&mut self) {
+        // `Child::kill` returns `Ok` when the child has already exited. An
+        // error means the same thing on some platforms; ignore it either way.
+        // `wait` reaps the process, including one that already exited.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
 fn decode_aac_ffmpeg(session: Session, url: &str) -> Result<()> {
     session.set_state(PlaybackState::Buffering);
     let host = cpal::default_host();
@@ -784,43 +846,48 @@ fn decode_aac_ffmpeg(session: Session, url: &str) -> Result<()> {
     let prebuffer_samples = (output_sample_rate as usize * output_channels) * 4;
     let prebuffer_frames = 96usize;
 
-    let mut ffmpeg = Command::new("ffmpeg")
-        .arg("-hide_banner")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-reconnect")
-        .arg("1")
-        .arg("-reconnect_streamed")
-        .arg("1")
-        .arg("-reconnect_delay_max")
-        .arg("5")
-        .arg("-thread_queue_size")
-        .arg("32")
-        .arg("-fflags")
-        .arg("nobuffer")
-        .arg("-flags")
-        .arg("low_delay")
-        .arg("-i")
-        .arg(url)
-        .arg("-vn")
-        .arg("-f")
-        .arg("f32le")
-        .arg("-ar")
-        .arg(output_sample_rate.to_string())
-        .arg("-ac")
-        .arg(output_channels.to_string())
-        .arg("pipe:1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("failed to start ffmpeg; install ffmpeg to decode AAC/HE-AAC streams")?;
+    let mut ffmpeg = FfmpegGuard {
+        child: Command::new("ffmpeg")
+            .arg("-hide_banner")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-reconnect")
+            .arg("1")
+            .arg("-reconnect_streamed")
+            .arg("1")
+            .arg("-reconnect_delay_max")
+            .arg("5")
+            .arg("-thread_queue_size")
+            .arg("32")
+            .arg("-fflags")
+            .arg("nobuffer")
+            .arg("-flags")
+            .arg("low_delay")
+            .arg("-i")
+            .arg(url)
+            .arg("-vn")
+            .arg("-f")
+            .arg("f32le")
+            .arg("-ar")
+            .arg(output_sample_rate.to_string())
+            .arg("-ac")
+            .arg(output_channels.to_string())
+            .arg("pipe:1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("failed to start ffmpeg; install ffmpeg to decode AAC/HE-AAC streams")?,
+        threads: Vec::new(),
+    };
 
     let child_stdout = ffmpeg
+        .child
         .stdout
         .take()
         .ok_or_else(|| anyhow!("ffmpeg stdout unavailable"))?;
     let child_stderr = ffmpeg
+        .child
         .stderr
         .take()
         .ok_or_else(|| anyhow!("ffmpeg stderr unavailable"))?;
@@ -866,6 +933,8 @@ fn decode_aac_ffmpeg(session: Session, url: &str) -> Result<()> {
         }
         Ok(())
     });
+    ffmpeg.threads.push(stdout_thread);
+    ffmpeg.threads.push(stderr_thread);
 
     while session.is_active() {
         if let Some(status) = ffmpeg.try_wait()? {
@@ -924,10 +993,7 @@ fn decode_aac_ffmpeg(session: Session, url: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let _ = ffmpeg.kill();
-    let _ = ffmpeg.wait();
-    let _ = stdout_thread.join();
-    let _ = stderr_thread.join();
+    drop(ffmpeg);
     std::thread::sleep(Duration::from_millis(10));
     if let Some(status) = ffmpeg_exit {
         return Err(anyhow!("ffmpeg exited unexpectedly: {status}"));
@@ -1717,5 +1783,92 @@ mod tests {
             "unexpected error: {error}"
         );
         assert!(buffers > 20, "decoded only {buffers} buffers");
+    }
+
+    /// `stat` state character from `/proc`, or `None` when the pid has been
+    /// reaped. A zombie is `Some('Z')` and still occupies a process slot.
+    #[cfg(target_os = "linux")]
+    fn process_state(pid: u32) -> Option<char> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = stat.rsplit_once(')')?.1.trim_start();
+        rest.chars().next()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ffmpeg_guard_drop_kills_and_reaps_the_child() {
+        let mut child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        let mut stdout = child.stdout.take().expect("stdout");
+        // Blocked until the pipe closes, so Drop has to kill the child before
+        // it can join this thread.
+        let reader = std::thread::spawn(move || -> Result<()> {
+            let mut buffer = [0u8; 32];
+            let _ = stdout.read(&mut buffer);
+            Ok(())
+        });
+
+        let state_before = process_state(pid);
+        assert!(
+            matches!(state_before, Some(state) if state != 'Z'),
+            "sleep should still be running before drop, state={state_before:?}"
+        );
+
+        let started = Instant::now();
+        drop(FfmpegGuard {
+            child,
+            threads: vec![reader],
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "dropping the guard took {elapsed:?}; the child was not killed"
+        );
+        assert_eq!(
+            process_state(pid),
+            None,
+            "child {pid} should be gone and reaped"
+        );
+    }
+
+    #[test]
+    fn audio_session_panic_sets_error_and_clears_playing() {
+        struct ResetPlayback;
+        impl Drop for ResetPlayback {
+            fn drop(&mut self) {
+                INJECT_SESSION_PANIC.store(false, Ordering::SeqCst);
+                end_test_session();
+            }
+        }
+
+        let _guard = lock_global_state();
+        let _reset = ResetPlayback;
+        end_test_session();
+        INJECT_SESSION_PANIC.store(true, Ordering::SeqCst);
+
+        let url = std::ffi::CString::new("http://127.0.0.1/injected-panic").expect("url");
+        assert_eq!(unsafe { cascadia_audio_start(url.as_ptr()) }, 1);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if !PLAYING.load(Ordering::SeqCst) && state() == PlaybackState::Error {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert_eq!(state(), PlaybackState::Error);
+        assert!(!PLAYING.load(Ordering::SeqCst));
+        let message = LAST_ERROR.lock().expect("error lock").clone();
+        assert!(
+            message.contains("injected session panic"),
+            "panic message was not recorded: {message}"
+        );
     }
 }
