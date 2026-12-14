@@ -713,7 +713,11 @@ pub unsafe extern "C" fn cascadia_audio_debug_telemetry(
     1
 }
 
+/// Consecutive failed reconnects before a session gives up.
 const MAX_RECONNECT_ATTEMPTS: usize = 3;
+/// An attempt that reached `Playing` and ran this long recovered the stream,
+/// so its failure starts a fresh run of [`MAX_RECONNECT_ATTEMPTS`].
+const STABLE_PLAYBACK: Duration = Duration::from_secs(30);
 
 fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     // Coercing `&Box<dyn Any>` to `&(dyn Any + Send)` unsizes the box, so the
@@ -741,6 +745,27 @@ async fn stream_and_play(session: Session, url: String) -> Result<()> {
         inject_session_panic();
     }
 
+    run_with_reconnects(session, STABLE_PLAYBACK, || {
+        stream_and_play_once(session, &url)
+    })
+    .await
+}
+
+/// Runs `attempt` until it ends normally, playback is stopped, or
+/// [`MAX_RECONNECT_ATTEMPTS`] reconnects in a row have failed.
+///
+/// The limit counts consecutive failures, not failures over the whole
+/// session: an attempt that played for `stable_after` resets it, so a stream
+/// that drops now and then over hours keeps reconnecting.
+async fn run_with_reconnects<F, Fut>(
+    session: Session,
+    stable_after: Duration,
+    mut attempt: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let mut attempts = 0usize;
     loop {
         if !session.is_active() {
@@ -766,7 +791,12 @@ async fn stream_and_play(session: Session, url: String) -> Result<()> {
             }
         }
 
-        let result = stream_and_play_once(session, &url).await;
+        let started = Instant::now();
+        let result = attempt().await;
+        if result.is_err() && state() == PlaybackState::Playing && started.elapsed() >= stable_after
+        {
+            attempts = 0;
+        }
         match result {
             Ok(()) => return Ok(()),
             Err(_err) if session.stop_requested() => return Ok(()),
@@ -846,13 +876,22 @@ fn next_http_url(text: &str) -> Option<usize> {
     }
 }
 
-/// End of a URL inside an error string. reqwest wraps URLs in parentheses.
-/// A colon followed by whitespace is the separator in our own messages
-/// (`{url}: {reason}`), not part of the URL. A port (`:8080`) is kept.
+/// End of a URL inside an error string. reqwest wraps URLs in parentheses,
+/// but `)` is also legal, unencoded, in a query (`?sig=a)b`), so a `)` ends
+/// the URL only when no more URL text follows it. A colon followed by
+/// whitespace is the separator in our own messages (`{url}: {reason}`), not
+/// part of the URL. A port (`:8080`) is kept.
 fn url_boundary(url_and_after: &str) -> usize {
     let mut chars = url_and_after.char_indices().peekable();
     while let Some((index, c)) = chars.next() {
-        if c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '<' | '>') {
+        if c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>') {
+            return index;
+        }
+        if c == ')'
+            && chars
+                .peek()
+                .is_none_or(|&(_, next)| !continues_url_after_paren(next))
+        {
             return index;
         }
         if c == ':' && chars.peek().is_some_and(|(_, next)| next.is_whitespace()) {
@@ -862,12 +901,34 @@ fn url_boundary(url_and_after: &str) -> usize {
     url_and_after.len()
 }
 
+/// Whether `next`, right after a `)`, is more of the URL rather than the
+/// text around it.
+fn continues_url_after_paren(next: char) -> bool {
+    !next.is_whitespace() && !matches!(next, ')' | '"' | '\'' | '<' | '>' | ':' | ',' | ';')
+}
+
 fn http_failure(prefix: &str, url: &str, err: impl std::fmt::Display) -> anyhow::Error {
     anyhow!(
         "{prefix}: {}: {}",
         redact_stream_url(url),
-        redact_urls_in_text(&err.to_string())
+        redact_request_url(&err.to_string(), url)
     )
+}
+
+/// Redacts `text`, which may quote the request `url` as given or as reqwest
+/// serialised it. Both forms are replaced whole before the general pass, so
+/// a query whose characters look like the end of a URL cannot leave part of
+/// a token behind.
+fn redact_request_url(text: &str, url: &str) -> String {
+    let mut text = text.to_owned();
+    if !url.is_empty() {
+        text = text.replace(url, &redact_stream_url(url));
+    }
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        let parsed = parsed.as_str();
+        text = text.replace(parsed, &redact_stream_url(parsed));
+    }
+    redact_urls_in_text(&text)
 }
 
 async fn open_http_stream(
@@ -1894,7 +1955,7 @@ fn prebuffer_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::rc::Rc;
@@ -2910,6 +2971,51 @@ mod tests {
         );
     }
 
+    /// Runs `run_with_reconnects` against an attempt that reaches
+    /// `Playing` and then fails `failures` times before ending normally.
+    /// Returns the result and how many attempts ran.
+    fn reconnect_after_playing(failures: usize, stable_after: Duration) -> (Result<()>, usize) {
+        let session = begin_test_session();
+        let calls = Cell::new(0usize);
+        let result = RUNTIME.block_on(run_with_reconnects(session, stable_after, || {
+            calls.set(calls.get() + 1);
+            let call = calls.get();
+            async move {
+                session.set_state(PlaybackState::Playing);
+                if call <= failures {
+                    Err(anyhow!("stream read failed: connection reset"))
+                } else {
+                    Ok(())
+                }
+            }
+        }));
+        end_test_session();
+        (result, calls.get())
+    }
+
+    #[test]
+    fn a_stream_that_played_gets_a_fresh_reconnect_budget() {
+        let _guard = lock_global_state();
+        // More drops than MAX_RECONNECT_ATTEMPTS over the session, each
+        // after the stream had been playing: every one reconnects.
+        let failures = MAX_RECONNECT_ATTEMPTS + 2;
+        let (result, calls) = reconnect_after_playing(failures, Duration::ZERO);
+        result.expect("each drop after stable playback reconnects");
+        assert_eq!(calls, failures + 1);
+    }
+
+    #[test]
+    fn reconnects_that_never_play_stably_still_give_up() {
+        let _guard = lock_global_state();
+        let (result, calls) = reconnect_after_playing(usize::MAX, Duration::from_secs(3600));
+        let error = result.expect_err("consecutive failures are capped");
+        assert!(
+            error.to_string().contains("reconnect attempts"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(calls, MAX_RECONNECT_ATTEMPTS + 1);
+    }
+
     #[test]
     fn http_errors_omit_query_and_userinfo() {
         let _guard = lock_global_state();
@@ -2936,6 +3042,51 @@ mod tests {
         let chained = format!("{err:#}");
         assert!(!chained.contains("s3cret"), "{chained}");
         assert!(!chained.contains("supersecret"), "{chained}");
+    }
+
+    #[test]
+    fn redaction_keeps_a_parenthesis_in_the_query_from_leaking_the_token() {
+        // reqwest quotes the URL as `(url)`, and `)` is legal in a query.
+        let text = "error sending request for url (https://h/a?sig=ab)SECRET)";
+        assert_eq!(
+            redact_urls_in_text(text),
+            "error sending request for url (https://h/a)"
+        );
+        let text = "error sending request for url (https://h/a?t=(x)SECRET): connection refused";
+        assert_eq!(
+            redact_urls_in_text(text),
+            "error sending request for url (https://h/a): connection refused"
+        );
+        // A URL in prose still ends at its closing parenthesis.
+        assert_eq!(
+            redact_urls_in_text("see (https://h/a?t=1), then retry"),
+            "see (https://h/a), then retry"
+        );
+    }
+
+    #[test]
+    fn http_errors_omit_a_token_with_parentheses_in_the_query() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        // `))` defeats any boundary rule: only the request URL itself,
+        // matched whole, finds where the token ends.
+        let url = format!("http://{address}/live.mp3?sig=ab))SECRET)TAIL");
+        let err = match RUNTIME.block_on(open_http_stream(session, &url)) {
+            Err(err) => err,
+            Ok(_) => panic!("expected the refused connection to fail"),
+        };
+        end_test_session();
+
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&format!("http://{address}/live.mp3")),
+            "{text}"
+        );
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("TAIL"), "{text}");
     }
 
     /// Accepts one connection, reads the request, and never responds.
