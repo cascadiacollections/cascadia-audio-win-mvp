@@ -1,6 +1,8 @@
 use std::collections::VecDeque;
 use std::ffi::CStr;
-use std::io::{BufReader, Error as IoError, ErrorKind, Read, Result as IoResult, Seek, SeekFrom};
+use std::io::{
+    BufReader, Error as IoError, ErrorKind, Read, Result as IoResult, Seek, SeekFrom, Write,
+};
 use std::os::raw::c_char;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -25,6 +27,7 @@ use symphonia::core::formats::{FormatOptions, FormatReader, TrackType};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::default::{get_codecs, get_probe};
+use tokio::sync::Notify;
 
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static VOLUME_BITS: AtomicU32 = AtomicU32::new(f32::to_bits(1.0));
@@ -43,6 +46,17 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .build()
         .expect("failed to create tokio runtime")
 });
+/// Wakes network awaits when playback stops. A notify that lands before the
+/// waiter is registered is covered by the poll in `Session::until_inactive`.
+static STOP_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
+/// Shared by every open, including reconnects, so timeouts are not per call.
+static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(HTTP_READ_TIMEOUT)
+        .build()
+        .expect("failed to build HTTP client")
+});
 
 /// Generation of the most recently started playback session. A session that
 /// has been stopped and superseded by a newer start keeps its old generation,
@@ -60,6 +74,14 @@ static INJECT_SESSION_PANIC: AtomicBool = AtomicBool::new(false);
 const OUTPUT_BUFFER_FRAMES: u32 = 8192;
 /// Longest a stream that ended normally waits for its queued audio to play.
 const MAX_DRAIN_WAIT: Duration = Duration::from_secs(5);
+/// TCP handshake budget. A connect that never completes must not pin the session.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Budget for each body read, and for the wait for response headers.
+///
+/// reqwest's read timeout starts only after the response body exists, so a
+/// peer that accepts and then sends nothing is bounded separately around
+/// `send`.
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -90,9 +112,10 @@ fn state() -> PlaybackState {
 }
 
 fn set_error(message: &str) {
+    let message = redact_urls_in_text(message);
     if let Ok(mut lock) = LAST_ERROR.lock() {
         lock.clear();
-        lock.push_str(message);
+        lock.push_str(&message);
     }
     set_state(PlaybackState::Error);
 }
@@ -155,6 +178,23 @@ impl Session {
     /// opposed to failing on its own.
     fn stop_requested(self) -> bool {
         !self.is_current() || stop_requested()
+    }
+
+    /// Resolves when this session should abandon an in-flight await.
+    ///
+    /// `stop` notifies current waiters and also clears `PLAYING`, so a notify
+    /// that arrives before `notified()` is polled is still observed on the
+    /// next 50 ms poll.
+    async fn until_inactive(self) {
+        loop {
+            if !self.is_active() {
+                return;
+            }
+            tokio::select! {
+                _ = STOP_NOTIFY.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+            }
+        }
     }
 
     fn set_state(self, state: PlaybackState) {
@@ -276,6 +316,7 @@ pub extern "C" fn cascadia_audio_stop() -> i32 {
     let _guard = lock_session();
     if PLAYING.swap(false, Ordering::SeqCst) {
         set_state(PlaybackState::Stopping);
+        STOP_NOTIFY.notify_waiters();
     }
     1
 }
@@ -410,7 +451,11 @@ async fn stream_and_play(session: Session, url: String) -> Result<()> {
         } else {
             RECONNECTS.fetch_add(1, Ordering::SeqCst);
             session.set_state(PlaybackState::Reconnecting);
-            tokio::time::sleep(Duration::from_secs((attempts as u64).min(5))).await;
+            tokio::select! {
+                biased;
+                _ = session.until_inactive() => {}
+                _ = tokio::time::sleep(Duration::from_secs((attempts as u64).min(5))) => {}
+            }
             if !session.is_active() {
                 continue;
             }
@@ -449,22 +494,123 @@ struct HttpStream<S> {
     body: S,
 }
 
+/// Drops userinfo and the query string so stream tokens never reach an error
+/// or the UI. The host and path stay so the message still identifies the stream.
+fn redact_stream_url(url: &str) -> String {
+    let without_query = match url.split_once('?') {
+        Some((base, _)) => base,
+        None => url,
+    };
+    let Some(scheme_sep) = without_query.find("://") else {
+        return without_query.to_owned();
+    };
+    let authority_start = scheme_sep + 3;
+    let rest = &without_query[authority_start..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let Some(at) = rest[..authority_end].rfind('@') else {
+        return without_query.to_owned();
+    };
+    let mut redacted = String::with_capacity(without_query.len() - (at + 1));
+    redacted.push_str(&without_query[..authority_start]);
+    redacted.push_str(&rest[at + 1..]);
+    redacted
+}
+
+/// Redacts every `http://` or `https://` URL embedded in `text`.
+fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = next_http_url(rest) {
+        let (before, url_and_after) = rest.split_at(start);
+        out.push_str(before);
+        let end = url_boundary(url_and_after);
+        let (url, after) = url_and_after.split_at(end);
+        out.push_str(&redact_stream_url(url));
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn next_http_url(text: &str) -> Option<usize> {
+    match (text.find("http://"), text.find("https://")) {
+        (Some(http), Some(https)) => Some(http.min(https)),
+        (Some(http), None) => Some(http),
+        (None, Some(https)) => Some(https),
+        (None, None) => None,
+    }
+}
+
+/// End of a URL inside an error string. reqwest wraps URLs in parentheses.
+/// A colon followed by whitespace is the separator in our own messages
+/// (`{url}: {reason}`), not part of the URL. A port (`:8080`) is kept.
+fn url_boundary(url_and_after: &str) -> usize {
+    let mut chars = url_and_after.char_indices().peekable();
+    while let Some((index, c)) = chars.next() {
+        if c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '<' | '>') {
+            return index;
+        }
+        if c == ':' && chars.peek().is_some_and(|(_, next)| next.is_whitespace()) {
+            return index;
+        }
+    }
+    url_and_after.len()
+}
+
+fn http_failure(prefix: &str, url: &str, err: impl std::fmt::Display) -> anyhow::Error {
+    anyhow!(
+        "{prefix}: {}: {}",
+        redact_stream_url(url),
+        redact_urls_in_text(&err.to_string())
+    )
+}
+
 async fn open_http_stream(
+    session: Session,
     url: &str,
 ) -> Result<HttpStream<impl Stream<Item = reqwest::Result<Bytes>> + Send + Unpin + 'static>> {
-    let client = reqwest::Client::new();
-    let response = client
+    let request = HTTP_CLIENT
         .get(url)
         .header("Icy-MetaData", HeaderValue::from_static("1"))
         .header(
             "User-Agent",
             HeaderValue::from_static("cascadia-audio-win-mvp/0.1"),
         )
-        .send()
-        .await
-        .with_context(|| format!("request failed for stream URL: {url}"))?
-        .error_for_status()
-        .with_context(|| format!("stream returned non-success status: {url}"))?;
+        .send();
+
+    let response = tokio::select! {
+        biased;
+        _ = session.until_inactive() => return Err(anyhow!("playback stopped")),
+        result = tokio::time::timeout(HTTP_READ_TIMEOUT, request) => {
+            match result {
+                Ok(Ok(response)) => response,
+                Ok(Err(err)) => {
+                    return Err(http_failure(
+                        "request failed for stream URL",
+                        url,
+                        &err,
+                    ));
+                }
+                Err(_) => {
+                    return Err(anyhow!(
+                        "timed out waiting for a response from {}",
+                        redact_stream_url(url)
+                    ));
+                }
+            }
+        }
+    };
+
+    let response = match response.error_for_status() {
+        Ok(response) => response,
+        Err(err) => {
+            return Err(http_failure(
+                "stream returned non-success status",
+                url,
+                &err,
+            ));
+        }
+    };
 
     let icy_interval = parse_icy_metaint(
         response
@@ -479,9 +625,14 @@ async fn open_http_stream(
         .map(|s| s.to_owned());
 
     let mut body = response.bytes_stream();
-    let first_chunk = match body.next().await {
+    let first_chunk = tokio::select! {
+        biased;
+        _ = session.until_inactive() => return Err(anyhow!("playback stopped")),
+        chunk = body.next() => chunk,
+    };
+    let first_chunk = match first_chunk {
         Some(Ok(chunk)) => Some(chunk),
-        Some(Err(err)) => return Err(anyhow!("stream read failed: {err}")),
+        Some(Err(err)) => return Err(http_failure("stream read failed", url, &err)),
         None => None,
     };
 
@@ -511,14 +662,20 @@ where
 
     let producer = RUNTIME.spawn(async move {
         while session.is_active() {
-            match body.next().await {
+            let next = tokio::select! {
+                biased;
+                _ = session.until_inactive() => break,
+                chunk = body.next() => chunk,
+            };
+            match next {
                 Some(Ok(chunk)) => {
                     if tx.send(Ok(chunk)).is_err() {
                         break;
                     }
                 }
                 Some(Err(err)) => {
-                    let _ = tx.send(Err(IoError::other(format!("stream read failed: {err}"))));
+                    let message = redact_urls_in_text(&format!("stream read failed: {err}"));
+                    let _ = tx.send(Err(IoError::other(message)));
                     break;
                 }
                 None => break,
@@ -530,20 +687,44 @@ where
 }
 
 async fn stream_and_play_once(session: Session, url: &str) -> Result<()> {
-    let stream = open_http_stream(url).await?;
-
-    let sniff = stream.first_chunk.as_deref();
-    if is_likely_aac(stream.content_type.as_deref(), url, sniff) {
+    // The path already names the codec, so ffmpeg is the only client.
+    if is_likely_aac(None, url, None) {
         session.set_state(PlaybackState::Buffering);
-        return decode_aac_ffmpeg(session, url);
+        return decode_aac_ffmpeg(session, AacSource::Url(url));
     }
 
-    let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
-
-    session.set_state(PlaybackState::Buffering);
-    let playback_result = decode_and_play(session, rx, stream.content_type, stream.icy_interval);
-    let _ = producer.await;
-    playback_result
+    let stream = open_http_stream(session, url).await?;
+    let sniff = stream.first_chunk.as_deref();
+    match classify_probed_audio(stream.content_type.as_deref(), url, sniff) {
+        ProbedAudio::ElementaryAac => {
+            session.set_state(PlaybackState::Buffering);
+            let icy_interval = stream.icy_interval;
+            let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
+            let playback_result =
+                decode_aac_ffmpeg(session, AacSource::Stream { rx, icy_interval });
+            producer.abort();
+            let _ = producer.await;
+            playback_result
+        }
+        ProbedAudio::SeekableMp4 => {
+            session.set_state(PlaybackState::Buffering);
+            // Sniffing already consumed this response. An MP4 index may sit
+            // past those bytes, and ffmpeg cannot seek on a pipe (a slow
+            // pipe of an m4a demuxes as "partial file" and emits no audio).
+            // Drop the probe before the second open so the two connections
+            // do not overlap.
+            drop(stream);
+            decode_aac_ffmpeg(session, AacSource::Url(url))
+        }
+        ProbedAudio::Symphonia => {
+            let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
+            session.set_state(PlaybackState::Buffering);
+            let playback_result =
+                decode_and_play(session, rx, stream.content_type, stream.icy_interval);
+            let _ = producer.await;
+            playback_result
+        }
+    }
 }
 
 fn is_likely_aac(content_type: Option<&str>, url: &str, sniff: Option<&[u8]>) -> bool {
@@ -579,6 +760,47 @@ fn is_likely_aac(content_type: Option<&str>, url: &str, sniff: Option<&[u8]>) ->
     }
 
     false
+}
+
+/// How to play a response whose headers and first bytes have been sniffed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbedAudio {
+    Symphonia,
+    /// ADTS/ADIF, or an AAC content type. The open body is piped to ffmpeg.
+    ElementaryAac,
+    /// `audio/mp4`. ffmpeg opens the URL itself because the container may need a seek.
+    SeekableMp4,
+}
+
+fn content_type_is_mp4(content_type: Option<&str>) -> bool {
+    content_type
+        .map(|ct| ct.to_ascii_lowercase().contains("mp4"))
+        .unwrap_or(false)
+}
+
+fn classify_probed_audio(
+    content_type: Option<&str>,
+    url: &str,
+    sniff: Option<&[u8]>,
+) -> ProbedAudio {
+    if !is_likely_aac(content_type, url, sniff) {
+        return ProbedAudio::Symphonia;
+    }
+    if content_type_is_mp4(content_type) {
+        return ProbedAudio::SeekableMp4;
+    }
+    ProbedAudio::ElementaryAac
+}
+
+/// Where ffmpeg reads AAC from.
+enum AacSource<'a> {
+    /// One HTTP open, done by ffmpeg. Used for extension URLs and for MP4.
+    Url(&'a str),
+    /// The connection already opened to sniff the codec.
+    Stream {
+        rx: Receiver<IoResult<Bytes>>,
+        icy_interval: Option<usize>,
+    },
 }
 
 /// A probed stream and a decoder for its default audio track.
@@ -801,15 +1023,18 @@ impl F32leReader {
     }
 }
 
-/// Owns an ffmpeg child and the threads reading its stdout and stderr.
+/// Owns an ffmpeg child and the threads that feed it or read its pipes.
 ///
-/// On drop the child is killed (an already-exited child is not an error),
-/// waited on so it is reaped, and the reader threads are joined. Every exit
-/// from `decode_aac_ffmpeg`, including `?` after the process is spawned,
-/// therefore cleans up.
+/// On drop the feed is cancelled, the child is killed (an already-exited
+/// child is not an error), waited on so it is reaped, and the threads are
+/// joined. Feeder threads are queued before the stdout reader so the pump
+/// drops its bridge before the writer is joined. Every exit from
+/// `decode_aac_ffmpeg`, including `?` after the process is spawned, therefore
+/// cleans up.
 struct FfmpegGuard {
     child: Child,
     threads: Vec<JoinHandle<Result<()>>>,
+    cancel_feed: Option<Arc<AtomicBool>>,
 }
 
 impl FfmpegGuard {
@@ -820,9 +1045,13 @@ impl FfmpegGuard {
 
 impl Drop for FfmpegGuard {
     fn drop(&mut self) {
+        if let Some(cancel) = &self.cancel_feed {
+            cancel.store(true, Ordering::SeqCst);
+        }
         // `Child::kill` returns `Ok` when the child has already exited. An
         // error means the same thing on some platforms; ignore it either way.
         // `wait` reaps the process, including one that already exited.
+        // Killing also closes stdin, so a writer blocked on a full pipe wakes.
         let _ = self.child.kill();
         let _ = self.child.wait();
         for thread in self.threads.drain(..) {
@@ -831,7 +1060,141 @@ impl Drop for FfmpegGuard {
     }
 }
 
-fn decode_aac_ffmpeg(session: Session, url: &str) -> Result<()> {
+/// Copies an already-open elementary AAC body to ffmpeg's stdin, stripping
+/// ICY metadata the probe requested. The pump polls `cancel` so drop can
+/// unblock the writer, which is stuck in `ChannelSource`'s blocking read
+/// until the bridge sender is dropped.
+fn spawn_aac_feeder<W>(
+    session: Session,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<IoResult<Bytes>>,
+    icy_interval: Option<usize>,
+    mut stdin: W,
+) -> Vec<JoinHandle<Result<()>>>
+where
+    W: Write + Send + 'static,
+{
+    let (bridge_tx, bridge_rx) = mpsc::sync_channel(32);
+    let pump = std::thread::spawn(move || -> Result<()> {
+        loop {
+            if cancel.load(Ordering::SeqCst) || !session.is_active() {
+                break;
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(chunk) => {
+                    if bridge_tx.send(chunk).is_err() {
+                        break;
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(())
+    });
+
+    let writer = std::thread::spawn(move || -> Result<()> {
+        let mut source = ChannelSource::new(bridge_rx, icy_interval, VecDeque::new());
+        let mut buffer = [0u8; 16 * 1024];
+        loop {
+            let n = match source.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(_) => break,
+            };
+            if stdin.write_all(&buffer[..n]).is_err() {
+                break;
+            }
+        }
+        let _ = stdin.flush();
+        Ok(())
+    });
+
+    vec![pump, writer]
+}
+
+fn spawn_ffmpeg_aac(
+    session: Session,
+    source: AacSource<'_>,
+    sample_rate: u32,
+    channels: usize,
+) -> Result<FfmpegGuard> {
+    let mut command = Command::new("ffmpeg");
+    command.arg("-hide_banner").arg("-loglevel").arg("error");
+    // `-reconnect` is an HTTP option. On a pipe it fails the process with
+    // "Option reconnect not found".
+    if matches!(source, AacSource::Url(_)) {
+        command
+            .arg("-reconnect")
+            .arg("1")
+            .arg("-reconnect_streamed")
+            .arg("1")
+            .arg("-reconnect_delay_max")
+            .arg("5");
+    }
+    command
+        .arg("-thread_queue_size")
+        .arg("32")
+        .arg("-fflags")
+        .arg("nobuffer")
+        .arg("-flags")
+        .arg("low_delay")
+        .arg("-i");
+    match &source {
+        AacSource::Url(url) => {
+            command.arg(url);
+        }
+        AacSource::Stream { .. } => {
+            command.arg("pipe:0");
+        }
+    }
+    command
+        .arg("-vn")
+        .arg("-f")
+        .arg("f32le")
+        .arg("-ar")
+        .arg(sample_rate.to_string())
+        .arg("-ac")
+        .arg(channels.to_string())
+        .arg("pipe:1")
+        .stdin(if matches!(source, AacSource::Url(_)) {
+            Stdio::null()
+        } else {
+            Stdio::piped()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command
+        .spawn()
+        .context("failed to start ffmpeg; install ffmpeg to decode AAC/HE-AAC streams")?;
+
+    let mut threads = Vec::new();
+    let mut cancel_feed = None;
+    if let AacSource::Stream { rx, icy_interval } = source {
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| anyhow!("ffmpeg stdin unavailable"))?;
+        let cancel = Arc::new(AtomicBool::new(false));
+        threads.extend(spawn_aac_feeder(
+            session,
+            Arc::clone(&cancel),
+            rx,
+            icy_interval,
+            stdin,
+        ));
+        cancel_feed = Some(cancel);
+    }
+
+    Ok(FfmpegGuard {
+        child,
+        threads,
+        cancel_feed,
+    })
+}
+
+fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
     session.set_state(PlaybackState::Buffering);
     let host = cpal::default_host();
     let device = host
@@ -846,40 +1209,7 @@ fn decode_aac_ffmpeg(session: Session, url: &str) -> Result<()> {
     let prebuffer_samples = (output_sample_rate as usize * output_channels) * 4;
     let prebuffer_frames = 96usize;
 
-    let mut ffmpeg = FfmpegGuard {
-        child: Command::new("ffmpeg")
-            .arg("-hide_banner")
-            .arg("-loglevel")
-            .arg("error")
-            .arg("-reconnect")
-            .arg("1")
-            .arg("-reconnect_streamed")
-            .arg("1")
-            .arg("-reconnect_delay_max")
-            .arg("5")
-            .arg("-thread_queue_size")
-            .arg("32")
-            .arg("-fflags")
-            .arg("nobuffer")
-            .arg("-flags")
-            .arg("low_delay")
-            .arg("-i")
-            .arg(url)
-            .arg("-vn")
-            .arg("-f")
-            .arg("f32le")
-            .arg("-ar")
-            .arg(output_sample_rate.to_string())
-            .arg("-ac")
-            .arg(output_channels.to_string())
-            .arg("pipe:1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("failed to start ffmpeg; install ffmpeg to decode AAC/HE-AAC streams")?,
-        threads: Vec::new(),
-    };
+    let mut ffmpeg = spawn_ffmpeg_aac(session, source, output_sample_rate, output_channels)?;
 
     let child_stdout = ffmpeg
         .child
@@ -1437,6 +1767,122 @@ mod tests {
     }
 
     #[test]
+    fn redacts_query_string_and_userinfo_from_stream_urls() {
+        assert_eq!(
+            redact_stream_url("https://example.com/live/channel.aac?token=abc"),
+            "https://example.com/live/channel.aac"
+        );
+        assert_eq!(
+            redact_stream_url("https://user:s3cret@example.com:8000/stream"),
+            "https://example.com:8000/stream"
+        );
+        assert_eq!(
+            redact_stream_url("https://user:s3cret@example.com/live.mp3?token=abc&sig=def"),
+            "https://example.com/live.mp3"
+        );
+        assert_eq!(
+            redact_stream_url("http://token@127.0.0.1:9/a"),
+            "http://127.0.0.1:9/a"
+        );
+        assert_eq!(
+            redact_stream_url("http://user:pw@[::1]:8080/live?token=abc"),
+            "http://[::1]:8080/live"
+        );
+        // '@' in the path is not userinfo.
+        assert_eq!(
+            redact_stream_url("https://example.com/user@name?x=1"),
+            "https://example.com/user@name"
+        );
+        let once = redact_stream_url("https://user:pw@h/a?t=1");
+        assert_eq!(redact_stream_url(&once), once);
+
+        let embedded = "request failed for stream URL: https://user:pw@h/a?token=abc: error sending request for url (https://user:pw@h/a?token=abc)";
+        let redacted = redact_urls_in_text(embedded);
+        assert_eq!(
+            redacted,
+            "request failed for stream URL: https://h/a: error sending request for url (https://h/a)"
+        );
+        assert!(!redacted.contains("pw"));
+        assert!(!redacted.contains("token"));
+    }
+
+    #[test]
+    fn sniffed_aac_reuses_the_open_stream_unless_it_is_mp4() {
+        assert_eq!(
+            classify_probed_audio(Some("audio/aacp"), "https://example.com/stream", None),
+            ProbedAudio::ElementaryAac
+        );
+        assert_eq!(
+            classify_probed_audio(
+                None,
+                "https://example.com/live",
+                Some(&[0xFF, 0xF1, 0x50, 0x80])
+            ),
+            ProbedAudio::ElementaryAac
+        );
+        assert_eq!(
+            classify_probed_audio(Some("audio/mpeg"), "https://example.com/live.mp3", None),
+            ProbedAudio::Symphonia
+        );
+        assert_eq!(
+            classify_probed_audio(Some("audio/mp4"), "https://example.com/stream", None),
+            ProbedAudio::SeekableMp4
+        );
+        assert!(is_likely_aac(
+            None,
+            "https://example.com/live/channel.aac?token=abc",
+            None
+        ));
+    }
+
+    #[test]
+    fn aac_feeder_strips_icy_metadata_and_unblocks_when_cancelled() {
+        let _guard = lock_global_state();
+        struct ResetPlayback;
+        impl Drop for ResetPlayback {
+            fn drop(&mut self) {
+                end_test_session();
+            }
+        }
+        let _reset = ResetPlayback;
+        let session = begin_test_session();
+
+        let audio = b"ABCDEFGH";
+        let wire = icy_wire(audio, 4);
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(Ok(Bytes::from(wire))).expect("send");
+        drop(tx);
+
+        let (mut reader, writer) = std::io::pipe().expect("pipe");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let threads = spawn_aac_feeder(session, Arc::clone(&cancel), rx, Some(4), writer);
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).expect("read feeder output");
+        for thread in threads {
+            thread.join().expect("feeder thread").expect("feeder");
+        }
+        assert_eq!(output, audio);
+
+        let (_hold, rx) = mpsc::sync_channel::<IoResult<Bytes>>(1);
+        let (mut reader, writer) = std::io::pipe().expect("pipe");
+        let cancel = Arc::new(AtomicBool::new(false));
+        let threads = spawn_aac_feeder(session, Arc::clone(&cancel), rx, None, writer);
+        let started = Instant::now();
+        cancel.store(true, Ordering::SeqCst);
+        for thread in threads {
+            thread.join().expect("feeder thread").expect("feeder");
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel took {:?}",
+            started.elapsed()
+        );
+        let mut output = Vec::new();
+        reader.read_to_end(&mut output).expect("read");
+        assert!(output.is_empty());
+    }
+
+    #[test]
     fn remix_channels_handles_common_layouts() {
         assert_eq!(
             remix_channels(&[0.5, -0.25], 1, 2),
@@ -1732,7 +2178,7 @@ mod tests {
     /// Returns the decode result and the number of decoded buffers.
     fn decode_http_stream(session: Session, url: &str) -> (Result<()>, usize) {
         let stream = RUNTIME
-            .block_on(open_http_stream(url))
+            .block_on(open_http_stream(session, url))
             .expect("open stream");
         let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
         let (ring_tx, ring_rx) = mpsc::sync_channel(4096);
@@ -1824,6 +2270,7 @@ mod tests {
         drop(FfmpegGuard {
             child,
             threads: vec![reader],
+            cancel_feed: None,
         });
         let elapsed = started.elapsed();
         assert!(
@@ -1870,5 +2317,103 @@ mod tests {
             message.contains("injected session panic"),
             "panic message was not recorded: {message}"
         );
+    }
+
+    #[test]
+    fn http_errors_omit_query_and_userinfo() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        let url = format!("http://user:s3cret@{address}/live.mp3?token=supersecret");
+        let err = match RUNTIME.block_on(open_http_stream(session, &url)) {
+            Err(err) => err,
+            Ok(_) => panic!("expected the refused connection to fail"),
+        };
+        end_test_session();
+
+        let text = err.to_string();
+        assert!(text.contains("request failed for stream URL"), "{text}");
+        assert!(
+            text.contains(&format!("http://{address}/live.mp3")),
+            "{text}"
+        );
+        assert!(!text.contains("s3cret"), "{text}");
+        assert!(!text.contains("supersecret"), "{text}");
+        assert!(!text.contains('?'), "{text}");
+        let chained = format!("{err:#}");
+        assert!(!chained.contains("s3cret"), "{chained}");
+        assert!(!chained.contains("supersecret"), "{chained}");
+    }
+
+    /// Accepts one connection, reads the request, and never responds.
+    fn serve_accept_and_stall() -> (String, Receiver<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("server address");
+        let (ready_tx, ready_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let _ = socket.set_read_timeout(Some(Duration::from_secs(30)));
+            let mut request = [0u8; 4096];
+            let mut signaled = false;
+            loop {
+                match socket.read(&mut request) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if !signaled {
+                            signaled = true;
+                            let _ = ready_tx.send(());
+                        }
+                    }
+                }
+            }
+        });
+        (
+            format!("http://user:s3cret@{address}/live.mp3?token=supersecret"),
+            ready_rx,
+        )
+    }
+
+    #[test]
+    fn stop_unblocks_a_server_that_accepts_and_never_replies() {
+        let _guard = lock_global_state();
+        struct ResetPlayback;
+        impl Drop for ResetPlayback {
+            fn drop(&mut self) {
+                end_test_session();
+            }
+        }
+        let _reset = ResetPlayback;
+        end_test_session();
+
+        let (url, accepted) = serve_accept_and_stall();
+        let url = std::ffi::CString::new(url).expect("url");
+        assert_eq!(unsafe { cascadia_audio_start(url.as_ptr()) }, 1);
+        accepted
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server accepted the request");
+
+        let started = Instant::now();
+        assert_eq!(cascadia_audio_stop(), 1);
+        while started.elapsed() < Duration::from_secs(3) {
+            if state() == PlaybackState::Stopped && cascadia_audio_is_playing() == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "stop took {:?} with state {:?}",
+            started.elapsed(),
+            state()
+        );
+        assert_eq!(state(), PlaybackState::Stopped);
+        assert_eq!(cascadia_audio_is_playing(), 0);
+        let message = LAST_ERROR.lock().expect("error lock").clone();
+        assert!(message.is_empty(), "{message}");
+        assert!(!message.contains("supersecret"));
+        assert!(!message.contains("s3cret"));
     }
 }
