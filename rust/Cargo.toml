@@ -15,6 +15,7 @@ bytes = "1"
 cpal = "0.18"
 futures = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
+rtrb = "0.4.1"
 symphonia = { version = "0.6", features = ["mp3", "aac", "ogg"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
@@ -33,7 +34,7 @@ panic = "unwind"
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-# The only public items are the C ABI entry points.
+# Public items are the C ABI and the realtime PCM queue the callback reads.
 missing_docs = "warn"
 
 [lints.clippy]
@@ -43,3 +44,10 @@ dbg_macro = "warn"
 todo = "warn"
 panic = "warn"
 undocumented_unsafe_blocks = "warn"
+
+[dev-dependencies]
+divan = "0.1.21"
+
+[[bench]]
+name = "callback_fill"
+harness = false

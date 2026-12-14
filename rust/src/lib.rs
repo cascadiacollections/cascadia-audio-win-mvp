@@ -11,7 +11,7 @@ use std::io::{
 use std::os::raw::c_char;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -269,12 +269,208 @@ fn stop_requested() -> bool {
     !PLAYING.load(Ordering::SeqCst) && state() == PlaybackState::Stopping
 }
 
-fn trim_queued_frames(queue: &mut VecDeque<Vec<f32>>, max_len: usize) {
-    while queue.len() > max_len {
-        if let Some(dropped) = queue.pop_front() {
-            consume_queued_buffers(1);
-            consume_buffered_samples(dropped.len() as u64);
+/// Largest PCM chunk copied into the ring in one commit.
+///
+/// One ffmpeg read is 16_384 samples. Staying under that keeps a single
+/// length record honest and lets the ring always accept a chunk while the
+/// prebuffer target has not been reached.
+const MAX_PCM_PUSH: usize = 16_384;
+
+/// What one output callback did with the ring.
+pub struct CallbackFill {
+    /// Samples copied from the ring. The rest of the device buffer is silence.
+    samples: u64,
+    /// Chunks fully consumed by this callback.
+    chunks: u64,
+    /// The producer is still running and the ring ran dry.
+    gap: bool,
+    /// The producer has finished and every committed sample has been copied.
+    drained: bool,
+}
+
+/// SPSC queue of `f32` samples for the output callback.
+///
+/// The decoder thread is the only producer. The cpal callback is the only
+/// consumer. Samples become visible only after `push` commits them and then
+/// publishes the chunk length, so the callback never observes a half-written
+/// chunk and never takes a lock.
+pub struct PcmProducer {
+    samples: rtrb::Producer<f32>,
+    lengths: rtrb::Producer<u32>,
+    finished: Arc<AtomicBool>,
+}
+
+/// The callback side of [`PcmProducer`].
+pub struct PcmConsumer {
+    samples: rtrb::Consumer<f32>,
+    lengths: rtrb::Consumer<u32>,
+    /// Samples still owed from the chunk whose length was already popped.
+    pending: u32,
+    finished: Arc<AtomicBool>,
+}
+
+/// Ring large enough to hold `prebuffer_samples` plus several max-sized chunks,
+/// so the producer can commit the chunk that crosses the prebuffer target
+/// before the callback exists to drain it.
+fn pcm_queue(prebuffer_samples: usize) -> (PcmProducer, PcmConsumer) {
+    let samples = prebuffer_samples
+        .saturating_add(MAX_PCM_PUSH.saturating_mul(4))
+        .max(MAX_PCM_PUSH.saturating_mul(2));
+    pcm_queue_with_capacity(samples)
+}
+
+/// A ring with room for `samples` plus the length records of those chunks.
+pub fn pcm_queue_with_capacity(samples: usize) -> (PcmProducer, PcmConsumer) {
+    let samples = samples.max(2);
+    let (sample_producer, sample_consumer) = rtrb::RingBuffer::new(samples);
+    let (length_producer, length_consumer) = rtrb::RingBuffer::new(4096);
+    let finished = Arc::new(AtomicBool::new(false));
+    (
+        PcmProducer {
+            samples: sample_producer,
+            lengths: length_producer,
+            finished: Arc::clone(&finished),
+        },
+        PcmConsumer {
+            samples: sample_consumer,
+            lengths: length_consumer,
+            pending: 0,
+            finished,
+        },
+    )
+}
+
+impl PcmProducer {
+    /// Copies `samples` into the ring, waiting while it is full.
+    ///
+    /// Returns false when `active` is false or the consumer has been dropped,
+    /// including halfway through a chunk. A chunk length is published only
+    /// after that piece is fully copied, so the callback does not play a
+    /// partial piece. Each published piece updates the playback counters.
+    pub fn push(&mut self, samples: &[f32], mut active: impl FnMut() -> bool) -> bool {
+        if samples.is_empty() {
+            return true;
         }
+        for piece in samples.chunks(MAX_PCM_PUSH) {
+            if !self.push_piece(piece, &mut active) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn push_piece(&mut self, samples: &[f32], active: &mut impl FnMut() -> bool) -> bool {
+        let mut rest = samples;
+        while !rest.is_empty() {
+            if !active() || self.samples.is_abandoned() {
+                return false;
+            }
+            let (_, remainder) = self.samples.push_partial_slice(rest);
+            if remainder.len() == rest.len() {
+                std::thread::sleep(Duration::from_millis(1));
+                continue;
+            }
+            rest = remainder;
+        }
+        let Ok(len) = u32::try_from(samples.len()) else {
+            return false;
+        };
+        loop {
+            if !active() || self.lengths.is_abandoned() {
+                return false;
+            }
+            if self.lengths.push(len).is_ok() {
+                BUFFERED_SAMPLES.fetch_add(samples.len() as u64, Ordering::Relaxed);
+                QUEUED_BUFFERS.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+impl Drop for PcmProducer {
+    fn drop(&mut self) {
+        // After the last successful push. An Acquire load that sees this
+        // also sees those samples.
+        self.finished.store(true, Ordering::Release);
+    }
+}
+
+impl PcmConsumer {
+    /// Copies queued samples into `output`, scaled by `volume`.
+    ///
+    /// Does not allocate, lock, or panic. A short read is silence.
+    pub fn copy_into(&mut self, output: &mut [f32], volume: f32) -> CallbackFill {
+        let mut written = 0usize;
+        let mut chunks = 0u64;
+        // After the producer finishes, one extra look picks up the last push.
+        let mut saw_finished = false;
+        while written < output.len() {
+            if self.pending == 0 {
+                match self.lengths.pop() {
+                    Ok(0) => continue,
+                    Ok(len) => self.pending = len,
+                    Err(_) => {
+                        if !saw_finished && self.finished.load(Ordering::Acquire) {
+                            saw_finished = true;
+                            continue;
+                        }
+                        output[written..].fill(0.0);
+                        return CallbackFill {
+                            samples: written as u64,
+                            chunks,
+                            gap: !saw_finished,
+                            drained: saw_finished,
+                        };
+                    }
+                }
+            }
+            let want = (output.len() - written).min(self.pending as usize);
+            let (filled, _) = self
+                .samples
+                .pop_partial_slice(&mut output[written..written + want]);
+            let n = filled.len();
+            if n == 0 {
+                if !saw_finished && self.finished.load(Ordering::Acquire) {
+                    saw_finished = true;
+                    continue;
+                }
+                output[written..].fill(0.0);
+                return CallbackFill {
+                    samples: written as u64,
+                    chunks,
+                    gap: !saw_finished,
+                    drained: saw_finished,
+                };
+            }
+            for sample in filled {
+                *sample *= volume;
+            }
+            written += n;
+            self.pending = self
+                .pending
+                .saturating_sub(u32::try_from(n).unwrap_or(u32::MAX));
+            if self.pending == 0 {
+                chunks += 1;
+            }
+        }
+        CallbackFill {
+            samples: written as u64,
+            chunks,
+            gap: false,
+            drained: false,
+        }
+    }
+
+    /// How many chunk lengths are sitting in the ring.
+    #[cfg(test)]
+    fn committed_chunks(&mut self) -> usize {
+        let mut count = 0usize;
+        while self.lengths.pop().is_ok() {
+            count += 1;
+        }
+        count
     }
 }
 
@@ -896,8 +1092,6 @@ fn decode_and_play(
         mut decoder,
         track_id,
     } = open_symphonia_decoder(session, rx, content_type.as_deref(), icy_interval)?;
-    let (ring_tx, ring_rx) = mpsc::sync_channel::<Vec<f32>>(64);
-
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -906,12 +1100,12 @@ fn decode_and_play(
     let output_channels = usize::from(config.channels);
     let output_sample_rate = config.sample_rate;
 
-    // Set by the callback once the decoder has finished and every queued
-    // buffer has been handed to the device.
+    let prebuffer_samples = (output_sample_rate as usize).saturating_mul(output_channels) * 4;
+    let (pcm_tx, mut pcm_rx) = pcm_queue(prebuffer_samples);
+    // Set by the callback once the decoder has finished and every committed
+    // sample has been copied to the device.
     let drained = Arc::new(AtomicBool::new(false));
     let drained_in_callback = Arc::clone(&drained);
-    let mut current = Vec::<f32>::new();
-    let mut current_idx = 0usize;
     let stream = device.build_output_stream(
         config,
         move |output: &mut [f32], _| {
@@ -921,27 +1115,15 @@ fn decode_and_play(
             }
 
             let volume = f32::from_bits(VOLUME_BITS.load(Ordering::Relaxed));
-            let (consumed, had_underrun) = fill_output(
-                output,
-                &mut current,
-                &mut current_idx,
-                volume,
-                || match ring_rx.try_recv() {
-                    Ok(next) => {
-                        consume_queued_buffers(1);
-                        Some(next)
-                    }
-                    Err(TryRecvError::Empty) => None,
-                    Err(TryRecvError::Disconnected) => {
-                        drained_in_callback.store(true, Ordering::SeqCst);
-                        None
-                    }
-                },
-            );
-            if had_underrun && !drained_in_callback.load(Ordering::SeqCst) {
+            let fill = pcm_rx.copy_into(output, volume);
+            if fill.gap {
                 UNDERRUNS.fetch_add(1, Ordering::Relaxed);
             }
-            consume_buffered_samples(consumed);
+            if fill.drained {
+                drained_in_callback.store(true, Ordering::SeqCst);
+            }
+            consume_queued_buffers(fill.chunks);
+            consume_buffered_samples(fill.samples);
             update_latency(output_sample_rate, output_channels);
         },
         move |_err| {},
@@ -950,12 +1132,12 @@ fn decode_and_play(
     stream.play()?;
     session.set_state(PlaybackState::Playing);
 
-    // decode_loop owns ring_tx, so the channel closes when it returns.
+    // decode_loop owns the producer, so dropping it marks the ring finished.
     decode_loop(
         session,
         &mut *format,
         &mut *decoder,
-        ring_tx,
+        pcm_tx,
         track_id,
         output_channels,
     )?;
@@ -976,46 +1158,6 @@ fn decode_and_play(
         ));
     }
     Ok(())
-}
-
-/// Copies queued PCM into `output`, carrying a partly played buffer over to
-/// the next callback in `current`/`current_idx`. `next_buffer` is asked for a
-/// new buffer each time the current one is used up.
-///
-/// Returns the number of queued samples written and whether the queue ran dry
-/// before `output` was full (the rest of `output` is then silence).
-fn fill_output(
-    output: &mut [f32],
-    current: &mut Vec<f32>,
-    current_idx: &mut usize,
-    volume: f32,
-    mut next_buffer: impl FnMut() -> Option<Vec<f32>>,
-) -> (u64, bool) {
-    let mut written = 0usize;
-    while written < output.len() {
-        if *current_idx >= current.len() {
-            match next_buffer() {
-                Some(next) => {
-                    *current = next;
-                    *current_idx = 0;
-                    continue;
-                }
-                None => {
-                    output[written..].fill(0.0);
-                    return (written as u64, true);
-                }
-            }
-        }
-
-        let count = (output.len() - written).min(current.len() - *current_idx);
-        let source = &current[*current_idx..*current_idx + count];
-        for (sample, &value) in output[written..written + count].iter_mut().zip(source) {
-            *sample = value * volume;
-        }
-        written += count;
-        *current_idx += count;
-    }
-    (written as u64, false)
 }
 
 /// Decodes ffmpeg's f32le output. Pipe reads can end anywhere, so the 1-3
@@ -1222,15 +1364,6 @@ fn spawn_ffmpeg_aac(
     })
 }
 
-/// Locks the PCM queue shared with the output callback.
-fn lock_audio_queue(queue: &Mutex<VecDeque<Vec<f32>>>) -> MutexGuard<'_, VecDeque<Vec<f32>>> {
-    #[allow(
-        clippy::expect_used,
-        reason = "a poisoned audio queue means a decoder thread already panicked; panicking preserves that failure instead of playing a torn buffer"
-    )]
-    queue.lock().expect("audio queue poisoned")
-}
-
 fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
     session.set_state(PlaybackState::Buffering);
     let host = cpal::default_host();
@@ -1241,10 +1374,9 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
     let output_channels = usize::from(config.channels);
     let output_sample_rate = config.sample_rate;
 
-    let queue: Arc<Mutex<VecDeque<Vec<f32>>>> = Arc::new(Mutex::new(VecDeque::new()));
-    let queue_for_callback = Arc::clone(&queue);
-    let prebuffer_samples = (output_sample_rate as usize * output_channels) * 4;
+    let prebuffer_samples = (output_sample_rate as usize).saturating_mul(output_channels) * 4;
     let prebuffer_frames = 96usize;
+    let (pcm_tx, mut pcm_rx) = pcm_queue(prebuffer_samples);
 
     let mut ffmpeg = spawn_ffmpeg_aac(session, source, output_sample_rate, output_channels)?;
 
@@ -1261,8 +1393,8 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
     let child_stdout = BufReader::new(child_stdout);
     let child_stderr = BufReader::new(child_stderr);
 
-    let stdout_queue = Arc::clone(&queue);
     let stdout_thread = std::thread::spawn(move || -> Result<()> {
+        let mut pcm_tx = pcm_tx;
         let mut child_stdout = child_stdout;
         let mut buffer = [0u8; 65536];
         let mut reader = F32leReader::default();
@@ -1281,11 +1413,9 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
                 continue;
             }
 
-            let mut queue_guard = lock_audio_queue(&stdout_queue);
-            BUFFERED_SAMPLES.fetch_add(samples.len() as u64, Ordering::Relaxed);
-            queue_guard.push_back(samples);
-            QUEUED_BUFFERS.fetch_add(1, Ordering::Relaxed);
-            trim_queued_frames(&mut queue_guard, 256);
+            if !pcm_tx.push(&samples, || session.is_active()) {
+                break;
+            }
         }
         Ok(())
     });
@@ -1304,22 +1434,29 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
     ffmpeg.threads.push(stderr_thread);
 
     while session.is_active() {
-        if let Some(status) = ffmpeg.try_wait()? {
+        let status = match ffmpeg.try_wait() {
+            Ok(status) => status,
+            Err(err) => {
+                // Drop the consumer before joining the stdout thread, so a
+                // producer blocked on a full ring observes `is_abandoned`.
+                drop(pcm_rx);
+                return Err(err.into());
+            }
+        };
+        if let Some(status) = status {
+            drop(pcm_rx);
             return Err(anyhow!("ffmpeg exited unexpectedly: {status}"));
         }
 
-        let queue_guard = lock_audio_queue(&queue_for_callback);
-        let buffered_samples = queue_guard.iter().map(|frame| frame.len()).sum::<usize>();
-        let ready = buffered_samples >= prebuffer_samples || queue_guard.len() >= prebuffer_frames;
-        drop(queue_guard);
-        if ready {
+        let buffered_samples = BUFFERED_SAMPLES.load(Ordering::Relaxed);
+        let queued_frames = QUEUED_BUFFERS.load(Ordering::Relaxed);
+        if buffered_samples >= prebuffer_samples as u64 || queued_frames >= prebuffer_frames as u64
+        {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let mut current = Vec::<f32>::new();
-    let mut current_idx = 0usize;
     let stream = device.build_output_stream(
         config,
         move |output: &mut [f32], _| {
@@ -1329,20 +1466,12 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
             }
 
             let volume = f32::from_bits(VOLUME_BITS.load(Ordering::Relaxed));
-            let mut queue_guard = lock_audio_queue(&queue_for_callback);
-            let (consumed, had_underrun) =
-                fill_output(output, &mut current, &mut current_idx, volume, || {
-                    let next = queue_guard.pop_front();
-                    if next.is_some() {
-                        consume_queued_buffers(1);
-                    }
-                    next
-                });
-            drop(queue_guard);
-            if had_underrun {
+            let fill = pcm_rx.copy_into(output, volume);
+            if fill.gap {
                 UNDERRUNS.fetch_add(1, Ordering::Relaxed);
             }
-            consume_buffered_samples(consumed);
+            consume_queued_buffers(fill.chunks);
+            consume_buffered_samples(fill.samples);
             update_latency(output_sample_rate, output_channels);
         },
         move |_err| {},
@@ -1383,7 +1512,7 @@ fn decode_loop(
     session: Session,
     format: &mut dyn FormatReader,
     decoder: &mut dyn AudioDecoder,
-    ring_tx: SyncSender<Vec<f32>>,
+    mut pcm_tx: PcmProducer,
     track_id: u32,
     output_channels: usize,
 ) -> Result<()> {
@@ -1414,11 +1543,9 @@ fn decode_loop(
         let mut samples = Vec::<f32>::with_capacity(decoded.samples_interleaved());
         decoded.copy_to_vec_interleaved(&mut samples);
         let remixed = remix_channels(&samples, input_channels, output_channels);
-        BUFFERED_SAMPLES.fetch_add(remixed.len() as u64, Ordering::Relaxed);
-        if ring_tx.send(remixed).is_err() {
+        if !pcm_tx.push(&remixed, || session.is_active()) {
             break;
         }
-        QUEUED_BUFFERS.fetch_add(1, Ordering::Relaxed);
     }
 
     Ok(())
@@ -2046,31 +2173,114 @@ mod tests {
     }
 
     #[test]
-    fn fill_output_carries_partial_buffers_across_callbacks() {
-        let mut queue: VecDeque<Vec<f32>> = (0..3)
-            .map(|buffer| (0..1000).map(|i| (buffer * 1000 + i) as f32).collect())
-            .collect();
-        let mut current = Vec::new();
-        let mut current_idx = 0;
+    fn callback_fill_carries_samples_across_callbacks_and_pads_silence() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(4096);
+        let samples: Vec<f32> = (0..3000).map(|i| i as f32).collect();
+        assert!(producer.push(&samples, || true));
+        drop(producer);
+
         let mut played = Vec::new();
         let mut output = vec![0.0f32; 512];
-        let mut consumed_total = 0;
-
-        // 3000 samples fill five 512-sample callbacks and part of a sixth.
+        let mut consumed_total = 0u64;
         for callback in 0..6 {
-            let (consumed, underrun) =
-                fill_output(&mut output, &mut current, &mut current_idx, 1.0, || {
-                    queue.pop_front()
-                });
-            consumed_total += consumed;
-            assert_eq!(underrun, callback == 5, "callback {callback}");
+            let fill = consumer.copy_into(&mut output, 1.0);
+            consumed_total += fill.samples;
+            assert!(!fill.gap, "callback {callback}");
+            assert_eq!(fill.drained, callback == 5, "callback {callback}");
             played.extend_from_slice(&output);
         }
-
         assert_eq!(consumed_total, 3000);
         assert!(played[3000..].iter().all(|&sample| sample == 0.0));
-        let expected: Vec<f32> = (0..3000).map(|i| i as f32).collect();
-        assert_eq!(&played[..3000], &expected[..]);
+        assert_eq!(&played[..3000], &samples[..]);
+    }
+
+    #[test]
+    fn underrun_writes_silence_without_counting_a_finished_stream() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        let (producer, mut consumer) = pcm_queue_with_capacity(128);
+        let mut output = vec![0.5f32; 32];
+        let fill = consumer.copy_into(&mut output, 1.0);
+        assert!(fill.gap);
+        assert!(!fill.drained);
+        assert_eq!(fill.samples, 0);
+        assert!(output.iter().all(|&sample| sample == 0.0));
+
+        drop(producer);
+        output.fill(0.5);
+        let fill = consumer.copy_into(&mut output, 1.0);
+        assert!(!fill.gap);
+        assert!(fill.drained);
+        assert!(output.iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn producer_and_consumer_interleave_without_tearing() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(256);
+        let total = 20_000usize;
+        let producer_thread = std::thread::spawn(move || {
+            let samples: Vec<f32> = (0..total).map(|i| i as f32).collect();
+            for chunk in samples.chunks(64) {
+                assert!(producer.push(chunk, || true));
+            }
+        });
+
+        let mut got = Vec::with_capacity(total);
+        let mut output = vec![0.0f32; 128];
+        while got.len() < total {
+            let fill = consumer.copy_into(&mut output, 1.0);
+            if fill.samples == 0 {
+                std::thread::yield_now();
+                continue;
+            }
+            got.extend_from_slice(&output[..fill.samples as usize]);
+        }
+        producer_thread.join().expect("producer thread");
+        let expected: Vec<f32> = (0..total).map(|i| i as f32).collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    fn stop_discards_an_uncommitted_chunk_and_unblocks_the_producer() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        let active = Arc::new(AtomicBool::new(true));
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(64);
+        let still_active = Arc::clone(&active);
+        let started = Instant::now();
+        let producer_thread = std::thread::spawn(move || {
+            producer.push(&vec![1.0; 1000], || still_active.load(Ordering::Relaxed))
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        active.store(false, Ordering::Relaxed);
+        let pushed = producer_thread.join().expect("producer thread");
+        assert!(!pushed);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "producer stayed blocked after stop"
+        );
+
+        let mut output = vec![0.5f32; 64];
+        let fill = consumer.copy_into(&mut output, 1.0);
+        assert_eq!(fill.samples, 0);
+        assert!(output.iter().all(|&sample| sample == 0.0));
+    }
+
+    #[test]
+    fn copy_into_applies_volume() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(32);
+        assert!(producer.push(&[2.0, -2.0], || true));
+        drop(producer);
+        let mut output = [0.0; 2];
+        let fill = consumer.copy_into(&mut output, 0.5);
+        assert_eq!(fill.samples, 2);
+        assert_eq!(output, [1.0, -1.0]);
     }
 
     #[test]
@@ -2125,21 +2335,18 @@ mod tests {
         assert!(total >= 5);
     }
 
-    #[test]
-    fn trim_queued_frames_updates_buffer_telemetry() {
-        let _guard = lock_global_state();
-        let queued_before = QUEUED_BUFFERS.swap(2, Ordering::SeqCst);
-        let buffered_before = BUFFERED_SAMPLES.swap(10, Ordering::SeqCst);
-
-        let mut queue = VecDeque::from([vec![1.0_f32; 4], vec![1.0_f32; 6]]);
-        trim_queued_frames(&mut queue, 1);
-
-        assert_eq!(queue.len(), 1);
-        assert_eq!(QUEUED_BUFFERS.load(Ordering::SeqCst), 1);
-        assert_eq!(BUFFERED_SAMPLES.load(Ordering::SeqCst), 6);
-
-        QUEUED_BUFFERS.store(queued_before, Ordering::SeqCst);
-        BUFFERED_SAMPLES.store(buffered_before, Ordering::SeqCst);
+    fn restore_queue_counters() -> impl Drop {
+        struct Restore(u64, u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                BUFFERED_SAMPLES.store(self.0, Ordering::SeqCst);
+                QUEUED_BUFFERS.store(self.1, Ordering::SeqCst);
+            }
+        }
+        Restore(
+            BUFFERED_SAMPLES.load(Ordering::SeqCst),
+            QUEUED_BUFFERS.load(Ordering::SeqCst),
+        )
     }
 
     #[test]
@@ -2222,7 +2429,9 @@ mod tests {
             .block_on(open_http_stream(session, url))
             .expect("open stream");
         let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
-        let (ring_tx, ring_rx) = mpsc::sync_channel(4096);
+        // The fixture is one second. The ring is sized so the decoder can
+        // finish without a callback draining it.
+        let (pcm_tx, mut pcm_rx) = pcm_queue(48_000 * 2 * 8);
         let result = open_symphonia_decoder(
             session,
             rx,
@@ -2234,13 +2443,13 @@ mod tests {
                 session,
                 &mut *track.format,
                 &mut *track.decoder,
-                ring_tx,
+                pcm_tx,
                 track.track_id,
                 2,
             )
         });
         let _ = RUNTIME.block_on(producer);
-        (result, ring_rx.try_iter().count())
+        (result, pcm_rx.committed_chunks())
     }
 
     #[test]
