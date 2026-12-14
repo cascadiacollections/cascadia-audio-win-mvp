@@ -1,3 +1,8 @@
+//! C ABI for live HTTP audio playback.
+//!
+//! Hosts call the `cascadia_audio_*` entry points through P/Invoke. Panics on
+//! the session thread are caught so they cannot unwind across that boundary.
+
 use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::io::{
@@ -40,6 +45,10 @@ static RECONNECTS: AtomicU64 = AtomicU64::new(0);
 static PLAYBACK_STATE: AtomicU32 = AtomicU32::new(PlaybackState::Stopped as u32);
 static LAST_ERROR: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
+    #[allow(
+        clippy::expect_used,
+        reason = "a static initializer cannot return the error, and playback cannot start without a runtime"
+    )]
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -51,6 +60,10 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 static STOP_NOTIFY: LazyLock<Notify> = LazyLock::new(Notify::new);
 /// Shared by every open, including reconnects, so timeouts are not per call.
 static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    #[allow(
+        clippy::expect_used,
+        reason = "a static initializer cannot return the error, and every stream open uses this client"
+    )]
     reqwest::Client::builder()
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
         .read_timeout(HTTP_READ_TIMEOUT)
@@ -311,6 +324,9 @@ pub unsafe extern "C" fn cascadia_audio_start(url: *const c_char) -> i32 {
     1
 }
 
+/// Asks the current session to stop. Returns 1.
+///
+/// If nothing is playing, the playback state is left unchanged.
 #[no_mangle]
 pub extern "C" fn cascadia_audio_stop() -> i32 {
     let _guard = lock_session();
@@ -321,6 +337,7 @@ pub extern "C" fn cascadia_audio_stop() -> i32 {
     1
 }
 
+/// Returns 1 while the current session is playing, otherwise 0.
 #[no_mangle]
 pub extern "C" fn cascadia_audio_is_playing() -> i32 {
     if PLAYING.load(Ordering::SeqCst) {
@@ -330,6 +347,10 @@ pub extern "C" fn cascadia_audio_is_playing() -> i32 {
     }
 }
 
+/// Returns the playback state discriminant.
+///
+/// `0` stopped, `1` starting, `2` buffering, `3` playing, `4` reconnecting,
+/// `5` stopping, `6` error.
 #[no_mangle]
 pub extern "C" fn cascadia_audio_state() -> i32 {
     PLAYBACK_STATE.load(Ordering::SeqCst) as i32
@@ -433,7 +454,14 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 async fn stream_and_play(session: Session, url: String) -> Result<()> {
     #[cfg(test)]
     if INJECT_SESSION_PANIC.swap(false, Ordering::SeqCst) {
-        panic!("injected session panic");
+        #[allow(
+            clippy::panic,
+            reason = "the session-panic test injects one panic so catch_unwind must clear PLAYING"
+        )]
+        fn inject_session_panic() -> ! {
+            panic!("injected session panic");
+        }
+        inject_session_panic();
     }
 
     let mut attempts = 0usize;
@@ -1194,6 +1222,15 @@ fn spawn_ffmpeg_aac(
     })
 }
 
+/// Locks the PCM queue shared with the output callback.
+fn lock_audio_queue(queue: &Mutex<VecDeque<Vec<f32>>>) -> MutexGuard<'_, VecDeque<Vec<f32>>> {
+    #[allow(
+        clippy::expect_used,
+        reason = "a poisoned audio queue means a decoder thread already panicked; panicking preserves that failure instead of playing a torn buffer"
+    )]
+    queue.lock().expect("audio queue poisoned")
+}
+
 fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
     session.set_state(PlaybackState::Buffering);
     let host = cpal::default_host();
@@ -1244,7 +1281,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
                 continue;
             }
 
-            let mut queue_guard = stdout_queue.lock().expect("audio queue poisoned");
+            let mut queue_guard = lock_audio_queue(&stdout_queue);
             BUFFERED_SAMPLES.fetch_add(samples.len() as u64, Ordering::Relaxed);
             queue_guard.push_back(samples);
             QUEUED_BUFFERS.fetch_add(1, Ordering::Relaxed);
@@ -1271,7 +1308,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
             return Err(anyhow!("ffmpeg exited unexpectedly: {status}"));
         }
 
-        let queue_guard = queue_for_callback.lock().expect("audio queue poisoned");
+        let queue_guard = lock_audio_queue(&queue_for_callback);
         let buffered_samples = queue_guard.iter().map(|frame| frame.len()).sum::<usize>();
         let ready = buffered_samples >= prebuffer_samples || queue_guard.len() >= prebuffer_frames;
         drop(queue_guard);
@@ -1292,7 +1329,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
             }
 
             let volume = f32::from_bits(VOLUME_BITS.load(Ordering::Relaxed));
-            let mut queue_guard = queue_for_callback.lock().expect("audio queue poisoned");
+            let mut queue_guard = lock_audio_queue(&queue_for_callback);
             let (consumed, had_underrun) =
                 fill_output(output, &mut current, &mut current_idx, volume, || {
                     let next = queue_guard.pop_front();
@@ -1514,6 +1551,10 @@ impl ChannelSource {
             return Ok(0);
         }
 
+        #[allow(
+            clippy::expect_used,
+            reason = "refill_chunk returns Ok(true) only after current_chunk is set"
+        )]
         let chunk = self.current_chunk.as_ref().expect("chunk is available");
         let available = chunk.len().saturating_sub(self.chunk_offset);
         let to_copy = available.min(out.len());
@@ -2300,7 +2341,9 @@ mod tests {
         INJECT_SESSION_PANIC.store(true, Ordering::SeqCst);
 
         let url = std::ffi::CString::new("http://127.0.0.1/injected-panic").expect("url");
-        assert_eq!(unsafe { cascadia_audio_start(url.as_ptr()) }, 1);
+        // SAFETY: `url` is a CString that outlives this call.
+        let started = unsafe { cascadia_audio_start(url.as_ptr()) };
+        assert_eq!(started, 1);
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
@@ -2389,7 +2432,9 @@ mod tests {
 
         let (url, accepted) = serve_accept_and_stall();
         let url = std::ffi::CString::new(url).expect("url");
-        assert_eq!(unsafe { cascadia_audio_start(url.as_ptr()) }, 1);
+        // SAFETY: `url` is a CString that outlives this call.
+        let started = unsafe { cascadia_audio_start(url.as_ptr()) };
+        assert_eq!(started, 1);
         accepted
             .recv_timeout(Duration::from_secs(2))
             .expect("server accepted the request");

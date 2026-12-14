@@ -16,12 +16,14 @@ const STATE_STARTING: i32 = 1;
 
 fn last_error() -> String {
     let mut buffer = vec![0u8; 512];
+    // SAFETY: `buffer` is a writable 512-byte allocation for this call.
     let len = unsafe { cascadia_audio_last_error(buffer.as_mut_ptr(), buffer.len()) };
     String::from_utf8_lossy(&buffer[..len as usize]).into_owned()
 }
 
 fn reconnects() -> u64 {
     let (mut underruns, mut latency_ms, mut reconnects) = (0, 0, 0);
+    // SAFETY: each pointer is a local `u64` that outlives the call.
     unsafe { cascadia_audio_debug_telemetry(&mut underruns, &mut latency_ms, &mut reconnects) };
     reconnects
 }
@@ -55,11 +57,15 @@ fn restart_after_stop_is_not_disturbed_by_the_old_session() {
     let (new_url, connections) = hanging_server();
     let new_url = CString::new(new_url).expect("url");
 
-    assert_eq!(unsafe { cascadia_audio_start(old_url.as_ptr()) }, 1);
+    // SAFETY: `old_url` is a CString that outlives this call.
+    let started = unsafe { cascadia_audio_start(old_url.as_ptr()) };
+    assert_eq!(started, 1);
     // The old session fails to connect and sleeps before its first retry.
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(cascadia_audio_stop(), 1);
-    assert_eq!(unsafe { cascadia_audio_start(new_url.as_ptr()) }, 1);
+    // SAFETY: `new_url` is a CString that outlives this call.
+    let started = unsafe { cascadia_audio_start(new_url.as_ptr()) };
+    assert_eq!(started, 1);
 
     // Unfixed, the old session wakes after 1 s, retries for about 6 s and
     // then stops playback with its own error.
