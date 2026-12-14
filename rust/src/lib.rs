@@ -846,13 +846,22 @@ fn next_http_url(text: &str) -> Option<usize> {
     }
 }
 
-/// End of a URL inside an error string. reqwest wraps URLs in parentheses.
-/// A colon followed by whitespace is the separator in our own messages
-/// (`{url}: {reason}`), not part of the URL. A port (`:8080`) is kept.
+/// End of a URL inside an error string. reqwest wraps URLs in parentheses,
+/// but `)` is also legal, unencoded, in a query (`?sig=a)b`), so a `)` ends
+/// the URL only when no more URL text follows it. A colon followed by
+/// whitespace is the separator in our own messages (`{url}: {reason}`), not
+/// part of the URL. A port (`:8080`) is kept.
 fn url_boundary(url_and_after: &str) -> usize {
     let mut chars = url_and_after.char_indices().peekable();
     while let Some((index, c)) = chars.next() {
-        if c.is_whitespace() || matches!(c, ')' | '"' | '\'' | '<' | '>') {
+        if c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>') {
+            return index;
+        }
+        if c == ')'
+            && chars
+                .peek()
+                .is_none_or(|&(_, next)| !continues_url_after_paren(next))
+        {
             return index;
         }
         if c == ':' && chars.peek().is_some_and(|(_, next)| next.is_whitespace()) {
@@ -862,12 +871,34 @@ fn url_boundary(url_and_after: &str) -> usize {
     url_and_after.len()
 }
 
+/// Whether `next`, right after a `)`, is more of the URL rather than the
+/// text around it.
+fn continues_url_after_paren(next: char) -> bool {
+    !next.is_whitespace() && !matches!(next, ')' | '"' | '\'' | '<' | '>' | ':' | ',' | ';')
+}
+
 fn http_failure(prefix: &str, url: &str, err: impl std::fmt::Display) -> anyhow::Error {
     anyhow!(
         "{prefix}: {}: {}",
         redact_stream_url(url),
-        redact_urls_in_text(&err.to_string())
+        redact_request_url(&err.to_string(), url)
     )
+}
+
+/// Redacts `text`, which may quote the request `url` as given or as reqwest
+/// serialised it. Both forms are replaced whole before the general pass, so
+/// a query whose characters look like the end of a URL cannot leave part of
+/// a token behind.
+fn redact_request_url(text: &str, url: &str) -> String {
+    let mut text = text.to_owned();
+    if !url.is_empty() {
+        text = text.replace(url, &redact_stream_url(url));
+    }
+    if let Ok(parsed) = reqwest::Url::parse(url) {
+        let parsed = parsed.as_str();
+        text = text.replace(parsed, &redact_stream_url(parsed));
+    }
+    redact_urls_in_text(&text)
 }
 
 async fn open_http_stream(
@@ -2936,6 +2967,51 @@ mod tests {
         let chained = format!("{err:#}");
         assert!(!chained.contains("s3cret"), "{chained}");
         assert!(!chained.contains("supersecret"), "{chained}");
+    }
+
+    #[test]
+    fn redaction_keeps_a_parenthesis_in_the_query_from_leaking_the_token() {
+        // reqwest quotes the URL as `(url)`, and `)` is legal in a query.
+        let text = "error sending request for url (https://h/a?sig=ab)SECRET)";
+        assert_eq!(
+            redact_urls_in_text(text),
+            "error sending request for url (https://h/a)"
+        );
+        let text = "error sending request for url (https://h/a?t=(x)SECRET): connection refused";
+        assert_eq!(
+            redact_urls_in_text(text),
+            "error sending request for url (https://h/a): connection refused"
+        );
+        // A URL in prose still ends at its closing parenthesis.
+        assert_eq!(
+            redact_urls_in_text("see (https://h/a?t=1), then retry"),
+            "see (https://h/a), then retry"
+        );
+    }
+
+    #[test]
+    fn http_errors_omit_a_token_with_parentheses_in_the_query() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        drop(listener);
+        // `))` defeats any boundary rule: only the request URL itself,
+        // matched whole, finds where the token ends.
+        let url = format!("http://{address}/live.mp3?sig=ab))SECRET)TAIL");
+        let err = match RUNTIME.block_on(open_http_stream(session, &url)) {
+            Err(err) => err,
+            Ok(_) => panic!("expected the refused connection to fail"),
+        };
+        end_test_session();
+
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&format!("http://{address}/live.mp3")),
+            "{text}"
+        );
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("TAIL"), "{text}");
     }
 
     /// Accepts one connection, reads the request, and never responds.
