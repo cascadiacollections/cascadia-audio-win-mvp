@@ -43,6 +43,8 @@ static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 static LATENCY_MS: AtomicU64 = AtomicU64::new(0);
 static RECONNECTS: AtomicU64 = AtomicU64::new(0);
 static PLAYBACK_STATE: AtomicU32 = AtomicU32::new(PlaybackState::Stopped as u32);
+/// When the playback state last became `Playing`, or `None` while it is not.
+static PLAYING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 static LAST_ERROR: LazyLock<Mutex<String>> = LazyLock::new(|| Mutex::new(String::new()));
 static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     #[allow(
@@ -109,7 +111,21 @@ enum PlaybackState {
 }
 
 fn set_state(state: PlaybackState) {
-    PLAYBACK_STATE.store(state as u32, Ordering::SeqCst);
+    let mut since = PLAYING_SINCE.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = PLAYBACK_STATE.swap(state as u32, Ordering::SeqCst);
+    if state != PlaybackState::Playing {
+        *since = None;
+    } else if previous != PlaybackState::Playing as u32 || since.is_none() {
+        *since = Some(Instant::now());
+    }
+}
+
+/// How long the playback state has been `Playing`, or `None` when it is not.
+fn playing_for() -> Option<Duration> {
+    let since = PLAYING_SINCE.lock().unwrap_or_else(PoisonError::into_inner);
+    since
+        .filter(|_| state() == PlaybackState::Playing)
+        .map(|since| since.elapsed())
 }
 
 fn state() -> PlaybackState {
@@ -715,8 +731,9 @@ pub unsafe extern "C" fn cascadia_audio_debug_telemetry(
 
 /// Consecutive failed reconnects before a session gives up.
 const MAX_RECONNECT_ATTEMPTS: usize = 3;
-/// An attempt that reached `Playing` and ran this long recovered the stream,
-/// so its failure starts a fresh run of [`MAX_RECONNECT_ATTEMPTS`].
+/// An attempt that had been `Playing` this long when it failed recovered the
+/// stream, so its failure starts a fresh run of [`MAX_RECONNECT_ATTEMPTS`].
+/// Time spent connecting and buffering before `Playing` does not count.
 const STABLE_PLAYBACK: Duration = Duration::from_secs(30);
 
 fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
@@ -791,10 +808,11 @@ where
             }
         }
 
-        let started = Instant::now();
         let result = attempt().await;
-        if result.is_err() && state() == PlaybackState::Playing && started.elapsed() >= stable_after
-        {
+        // Measured from when the attempt reached Playing, not from its start:
+        // an attempt that spent the window connecting and buffering, then
+        // dropped as soon as it played, did not recover the stream.
+        if result.is_err() && playing_for().is_some_and(|played| played >= stable_after) {
             attempts = 0;
         }
         match result {
@@ -3014,6 +3032,34 @@ mod tests {
             "unexpected error: {error}"
         );
         assert_eq!(calls, MAX_RECONNECT_ATTEMPTS + 1);
+    }
+
+    #[test]
+    fn time_spent_before_playing_does_not_count_as_stable_playback() {
+        let _guard = lock_global_state();
+        // Each attempt spends the whole window connecting and buffering,
+        // reaches Playing, and drops at once: it never played stably, so
+        // the consecutive-failure cap must still end the session.
+        let stable_after = Duration::from_millis(100);
+        let session = begin_test_session();
+        let calls = Cell::new(0usize);
+        let result = RUNTIME.block_on(run_with_reconnects(session, stable_after, || {
+            calls.set(calls.get() + 1);
+            let call = calls.get();
+            async move {
+                if call > MAX_RECONNECT_ATTEMPTS + 3 {
+                    return Ok(());
+                }
+                session.set_state(PlaybackState::Buffering);
+                tokio::time::sleep(stable_after * 2).await;
+                session.set_state(PlaybackState::Playing);
+                Err(anyhow!("stream read failed: connection reset"))
+            }
+        }));
+        end_test_session();
+        let error = result.expect_err("an attempt that never played stably is not a recovery");
+        assert!(error.to_string().contains("reconnect attempts"), "{error}");
+        assert_eq!(calls.get(), MAX_RECONNECT_ATTEMPTS + 1);
     }
 
     #[test]
