@@ -713,7 +713,11 @@ pub unsafe extern "C" fn cascadia_audio_debug_telemetry(
     1
 }
 
+/// Consecutive failed reconnects before a session gives up.
 const MAX_RECONNECT_ATTEMPTS: usize = 3;
+/// An attempt that reached `Playing` and ran this long recovered the stream,
+/// so its failure starts a fresh run of [`MAX_RECONNECT_ATTEMPTS`].
+const STABLE_PLAYBACK: Duration = Duration::from_secs(30);
 
 fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
     // Coercing `&Box<dyn Any>` to `&(dyn Any + Send)` unsizes the box, so the
@@ -741,6 +745,27 @@ async fn stream_and_play(session: Session, url: String) -> Result<()> {
         inject_session_panic();
     }
 
+    run_with_reconnects(session, STABLE_PLAYBACK, || {
+        stream_and_play_once(session, &url)
+    })
+    .await
+}
+
+/// Runs `attempt` until it ends normally, playback is stopped, or
+/// [`MAX_RECONNECT_ATTEMPTS`] reconnects in a row have failed.
+///
+/// The limit counts consecutive failures, not failures over the whole
+/// session: an attempt that played for `stable_after` resets it, so a stream
+/// that drops now and then over hours keeps reconnecting.
+async fn run_with_reconnects<F, Fut>(
+    session: Session,
+    stable_after: Duration,
+    mut attempt: F,
+) -> Result<()>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let mut attempts = 0usize;
     loop {
         if !session.is_active() {
@@ -766,7 +791,12 @@ async fn stream_and_play(session: Session, url: String) -> Result<()> {
             }
         }
 
-        let result = stream_and_play_once(session, &url).await;
+        let started = Instant::now();
+        let result = attempt().await;
+        if result.is_err() && state() == PlaybackState::Playing && started.elapsed() >= stable_after
+        {
+            attempts = 0;
+        }
         match result {
             Ok(()) => return Ok(()),
             Err(_err) if session.stop_requested() => return Ok(()),
@@ -1925,7 +1955,7 @@ fn prebuffer_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
     use std::rc::Rc;
@@ -2939,6 +2969,51 @@ mod tests {
             message.contains("injected session panic"),
             "panic message was not recorded: {message}"
         );
+    }
+
+    /// Runs `run_with_reconnects` against an attempt that reaches
+    /// `Playing` and then fails `failures` times before ending normally.
+    /// Returns the result and how many attempts ran.
+    fn reconnect_after_playing(failures: usize, stable_after: Duration) -> (Result<()>, usize) {
+        let session = begin_test_session();
+        let calls = Cell::new(0usize);
+        let result = RUNTIME.block_on(run_with_reconnects(session, stable_after, || {
+            calls.set(calls.get() + 1);
+            let call = calls.get();
+            async move {
+                session.set_state(PlaybackState::Playing);
+                if call <= failures {
+                    Err(anyhow!("stream read failed: connection reset"))
+                } else {
+                    Ok(())
+                }
+            }
+        }));
+        end_test_session();
+        (result, calls.get())
+    }
+
+    #[test]
+    fn a_stream_that_played_gets_a_fresh_reconnect_budget() {
+        let _guard = lock_global_state();
+        // More drops than MAX_RECONNECT_ATTEMPTS over the session, each
+        // after the stream had been playing: every one reconnects.
+        let failures = MAX_RECONNECT_ATTEMPTS + 2;
+        let (result, calls) = reconnect_after_playing(failures, Duration::ZERO);
+        result.expect("each drop after stable playback reconnects");
+        assert_eq!(calls, failures + 1);
+    }
+
+    #[test]
+    fn reconnects_that_never_play_stably_still_give_up() {
+        let _guard = lock_global_state();
+        let (result, calls) = reconnect_after_playing(usize::MAX, Duration::from_secs(3600));
+        let error = result.expect_err("consecutive failures are capped");
+        assert!(
+            error.to_string().contains("reconnect attempts"),
+            "unexpected error: {error}"
+        );
+        assert_eq!(calls, MAX_RECONNECT_ATTEMPTS + 1);
     }
 
     #[test]
