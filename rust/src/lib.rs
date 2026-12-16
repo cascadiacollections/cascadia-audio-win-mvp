@@ -855,12 +855,52 @@ where
     }
 }
 
-/// Parses an `icy-metaint` header value. Zero means the server sends no
+/// Most digits an `icy-metaint` value may have. Real intervals are a few
+/// thousand bytes. The sibling apps (smodr-winui3, sir-ios, ShoutKit) use the
+/// same limit.
+const MAX_ICY_METAINT_DIGITS: usize = 15;
+
+/// Parses one `icy-metaint` header value: 1 to 15 ASCII digits, with spaces
+/// or tabs around them. A sign, a radix prefix, an exponent or any other
+/// character makes the value invalid. Zero means the server sends no
 /// metadata blocks, the same as a missing header.
-fn parse_icy_metaint(value: Option<&str>) -> Option<usize> {
-    value
-        .and_then(|s| s.trim().parse::<usize>().ok())
+fn parse_icy_metaint_value(value: &[u8]) -> Option<usize> {
+    let digits = value
+        .iter()
+        .position(|&b| b != b' ' && b != b'\t')
+        .map_or(&[][..], |start| &value[start..]);
+    let digits = digits
+        .iter()
+        .rposition(|&b| b != b' ' && b != b'\t')
+        .map_or(&[][..], |end| &digits[..=end]);
+    if digits.is_empty()
+        || digits.len() > MAX_ICY_METAINT_DIGITS
+        || !digits.iter().all(u8::is_ascii_digit)
+    {
+        return None;
+    }
+    // 15 digits are below 10^15, so this cannot overflow a u64.
+    let interval = digits
+        .iter()
+        .fold(0u64, |n, &digit| n * 10 + u64::from(digit - b'0'));
+    usize::try_from(interval)
+        .ok()
         .filter(|&interval| interval > 0)
+}
+
+/// Parses every `icy-metaint` header of a response. A malformed value, or
+/// copies that disagree, mean no metadata: stripping at a guessed interval
+/// would cut audio bytes out of the stream as if they were metadata.
+fn parse_icy_metaint<'a>(values: impl IntoIterator<Item = &'a [u8]>) -> Option<usize> {
+    let mut interval = None;
+    for value in values {
+        let parsed = parse_icy_metaint_value(value)?;
+        if interval.is_some_and(|seen| seen != parsed) {
+            return None;
+        }
+        interval = Some(parsed);
+    }
+    interval
 }
 
 /// An HTTP audio stream with its first body chunk already read for sniffing.
@@ -871,29 +911,29 @@ struct HttpStream<S> {
     body: S,
 }
 
-/// Drops userinfo and the query string so stream tokens never reach an error
-/// or the UI. The host and path stay so the message still identifies the stream.
+/// What [`redact_stream_url`] leaves of text that is not an absolute URL.
+const HIDDEN_URL: &str = "[stream URL]";
+
+/// Reduces a stream URL to its scheme, host and port, so tokens never reach
+/// an error or the UI. Stream servers put them in the userinfo, the query,
+/// the fragment and the path too (`/listen/<key>/stream.mp3`), so only the
+/// origin stays. Text that does not parse as an absolute URL is replaced
+/// whole, as any part of it could be a secret.
 fn redact_stream_url(url: &str) -> String {
-    let without_query = match url.split_once('?') {
-        Some((base, _)) => base,
-        None => url,
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return HIDDEN_URL.to_owned();
     };
-    let Some(scheme_sep) = without_query.find("://") else {
-        return without_query.to_owned();
+    let Some(host) = parsed.host_str().filter(|host| !host.is_empty()) else {
+        return HIDDEN_URL.to_owned();
     };
-    let authority_start = scheme_sep + 3;
-    let rest = &without_query[authority_start..];
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let Some(at) = rest[..authority_end].rfind('@') else {
-        return without_query.to_owned();
-    };
-    let mut redacted = String::with_capacity(without_query.len() - (at + 1));
-    redacted.push_str(&without_query[..authority_start]);
-    redacted.push_str(&rest[at + 1..]);
-    redacted
+    match parsed.port() {
+        Some(port) => format!("{}://{host}:{port}", parsed.scheme()),
+        None => format!("{}://{host}", parsed.scheme()),
+    }
 }
 
-/// Redacts every `http://` or `https://` URL embedded in `text`.
+/// Redacts every `http://` or `https://` URL embedded in `text`, in any
+/// letter case.
 fn redact_urls_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -910,12 +950,15 @@ fn redact_urls_in_text(text: &str) -> String {
 }
 
 fn next_http_url(text: &str) -> Option<usize> {
-    match (text.find("http://"), text.find("https://")) {
-        (Some(http), Some(https)) => Some(http.min(https)),
-        (Some(http), None) => Some(http),
-        (None, Some(https)) => Some(https),
-        (None, None) => None,
-    }
+    // A match starts with an ASCII byte, so its index is a char boundary.
+    let bytes = text.as_bytes();
+    (0..bytes.len()).find(|&start| {
+        let rest = &bytes[start..];
+        [&b"http://"[..], &b"https://"[..]].iter().any(|scheme| {
+            rest.get(..scheme.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+        })
+    })
 }
 
 /// End of a URL inside an error string. reqwest wraps URLs in parentheses,
@@ -1035,8 +1078,9 @@ async fn open_http_stream(
     let icy_interval = parse_icy_metaint(
         response
             .headers()
-            .get("icy-metaint")
-            .and_then(|v| v.to_str().ok()),
+            .get_all("icy-metaint")
+            .iter()
+            .map(HeaderValue::as_bytes),
     );
     let content_type = response
         .headers()
@@ -1168,18 +1212,27 @@ fn mp4_route<S>(session: Session, url: &str) -> Result<StreamRoute<S>> {
 }
 
 async fn stream_and_play_once(session: Session, url: &str) -> Result<()> {
-    match open_route(session, url).await? {
+    let route = open_route(session, url).await?;
+    // The hand-off: from here on the attempt has to keep producing audio.
+    let stall = StallWatch::arm(STALL_CEILING);
+    match route {
         StreamRoute::Symphonia(stream) => {
             let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
             session.set_state(PlaybackState::Buffering);
-            let playback_result =
-                decode_and_play(session, rx, stream.content_type, stream.icy_interval);
-            let _ = producer.await;
-            playback_result
+            play_then_close(producer, || {
+                decode_and_play(
+                    session,
+                    rx,
+                    stream.content_type,
+                    stream.icy_interval,
+                    &stall,
+                )
+            })
+            .await
         }
         StreamRoute::Ffmpeg { source, producer } => {
             session.set_state(PlaybackState::Buffering);
-            let playback_result = decode_aac_ffmpeg(session, source);
+            let playback_result = decode_aac_ffmpeg(session, source, &stall);
             if let Some(producer) = producer {
                 producer.abort();
                 let _ = producer.await;
@@ -1187,6 +1240,22 @@ async fn stream_and_play_once(session: Session, url: &str) -> Result<()> {
             playback_result
         }
     }
+}
+
+/// Runs `play`, then closes the connection `producer` reads.
+///
+/// The producer is aborted rather than awaited. Once `play` has returned,
+/// a producer waiting on a slow or stalled body would keep the old
+/// connection open, and hold up the reconnect, until the next chunk or the
+/// 20 s read timeout.
+async fn play_then_close(
+    producer: tokio::task::JoinHandle<()>,
+    play: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let playback_result = play();
+    producer.abort();
+    let _ = producer.await;
+    playback_result
 }
 
 /// The URL path ends in an MP4 audio extension. The query is ignored.
@@ -1302,9 +1371,10 @@ fn open_symphonia_decoder(
     rx: Receiver<IoResult<Bytes>>,
     content_type: Option<&str>,
     icy_interval: Option<usize>,
+    stall: &StallWatch,
 ) -> Result<SymphoniaTrack> {
     let prebuffer = prebuffer_stream(session, &rx, 64 * 1024, Duration::from_secs(3));
-    let source = ChannelSource::new(rx, icy_interval, prebuffer);
+    let source = ChannelSource::new(rx, icy_interval, prebuffer).watch_stall(stall.clone());
 
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
 
@@ -1319,12 +1389,20 @@ fn open_symphonia_decoder(
         }
     }
 
-    let format = get_probe().probe(
+    let format = match get_probe().probe(
         &hint,
         mss,
         FormatOptions::default(),
         MetadataOptions::default(),
-    )?;
+    ) {
+        Ok(format) => format,
+        // A probe cut short by the stall ceiling would otherwise read as
+        // "no suitable format reader found".
+        Err(error) => {
+            stall.check()?;
+            return Err(error.into());
+        }
+    };
 
     let track = format
         .default_track(TrackType::Audio)
@@ -1347,13 +1425,14 @@ fn decode_and_play(
     rx: Receiver<IoResult<Bytes>>,
     content_type: Option<String>,
     icy_interval: Option<usize>,
+    stall: &StallWatch,
 ) -> Result<()> {
     session.set_state(PlaybackState::Buffering);
     let SymphoniaTrack {
         mut format,
         mut decoder,
         track_id,
-    } = open_symphonia_decoder(session, rx, content_type.as_deref(), icy_interval)?;
+    } = open_symphonia_decoder(session, rx, content_type.as_deref(), icy_interval, stall)?;
     let host = cpal::default_host();
     let device = host
         .default_output_device()
@@ -1402,6 +1481,7 @@ fn decode_and_play(
             sample_rate: output_sample_rate,
             fault: &fault,
         },
+        stall,
     )?;
 
     // The stream ended normally: let the queued audio play out before the
@@ -1674,7 +1754,7 @@ fn spawn_ffmpeg_aac(
     })
 }
 
-fn decode_aac_ffmpeg(session: Session, source: AacSource) -> Result<()> {
+fn decode_aac_ffmpeg(session: Session, source: AacSource, stall: &StallWatch) -> Result<()> {
     session.set_state(PlaybackState::Buffering);
     let host = cpal::default_host();
     let device = host
@@ -1697,6 +1777,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource) -> Result<()> {
     )?;
     let fault = OutputFault::default();
     let producer_fault = fault.clone();
+    let producer_stall = stall.clone();
 
     let child_stdout = ffmpeg
         .child
@@ -1731,9 +1812,12 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource) -> Result<()> {
                 continue;
             }
 
-            if !pcm_tx.push(&samples, || session.is_active() && !producer_fault.is_set()) {
+            if !pcm_tx.push(&samples, || {
+                session.is_active() && !producer_fault.is_set() && !producer_stall.expired()
+            }) {
                 break;
             }
+            producer_stall.progress();
         }
         Ok(())
     });
@@ -1751,28 +1835,17 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource) -> Result<()> {
     ffmpeg.threads.push(stdout_thread);
     ffmpeg.threads.push(stderr_thread);
 
-    while session.is_active() {
-        let status = match ffmpeg.try_wait() {
-            Ok(status) => status,
-            Err(err) => {
-                // Drop the consumer before joining the stdout thread, so a
-                // producer blocked on a full ring observes `is_abandoned`.
-                drop(pcm_rx);
-                return Err(err.into());
-            }
-        };
-        if let Some(status) = status {
-            drop(pcm_rx);
-            return Err(ffmpeg.exit_error(status));
-        }
-
-        let buffered_samples = BUFFERED_SAMPLES.load(Ordering::Relaxed);
-        let queued_frames = QUEUED_BUFFERS.load(Ordering::Relaxed);
-        if buffered_samples >= prebuffer_samples as u64 || queued_frames >= prebuffer_frames as u64
-        {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
+    if let Err(error) = wait_for_ffmpeg_prebuffer(
+        session,
+        &mut ffmpeg,
+        stall,
+        prebuffer_samples as u64,
+        prebuffer_frames as u64,
+    ) {
+        // Drop the consumer before joining the stdout thread, so a
+        // producer blocked on a full ring observes `is_abandoned`.
+        drop(pcm_rx);
+        return Err(error);
     }
 
     let stream = device.build_output_stream(
@@ -1796,7 +1869,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource) -> Result<()> {
     session.set_state(PlaybackState::Playing);
 
     let mut ffmpeg_exit = None;
-    while session.is_active() && !fault.is_set() {
+    while session.is_active() && !fault.is_set() && !stall.expired() {
         if let Some(status) = ffmpeg.try_wait()? {
             ffmpeg_exit = Some(ffmpeg.exit_error(status));
             break;
@@ -1811,6 +1884,33 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource) -> Result<()> {
     fault.check()?;
     if let Some(error) = ffmpeg_exit {
         return Err(error);
+    }
+    stall.check()
+}
+
+/// Waits until ffmpeg has queued `samples` samples or `chunks` chunks of
+/// PCM, or playback stops. Fails if ffmpeg exits first, or if the stall
+/// ceiling passes: ffmpeg that never writes a sample (a stream that
+/// trickles, or that it cannot decode) used to keep the session in
+/// `Buffering` for good.
+fn wait_for_ffmpeg_prebuffer(
+    session: Session,
+    ffmpeg: &mut FfmpegGuard,
+    stall: &StallWatch,
+    samples: u64,
+    chunks: u64,
+) -> Result<()> {
+    while session.is_active() {
+        if let Some(status) = ffmpeg.try_wait()? {
+            return Err(ffmpeg.exit_error(status));
+        }
+        stall.check()?;
+        if BUFFERED_SAMPLES.load(Ordering::Relaxed) >= samples
+            || QUEUED_BUFFERS.load(Ordering::Relaxed) >= chunks
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
     Ok(())
 }
@@ -1841,6 +1941,80 @@ impl OutputFault {
         match self.0.get() {
             Some(message) => Err(anyhow!("audio output stopped: {message}")),
             None => Ok(()),
+        }
+    }
+}
+
+/// How long an attempt may go without new audio before it is failed and the
+/// reconnect path takes over. Counted from the hand-off to the decoder, so
+/// the HTTP open (bounded by its own timeouts) does not use it up, and
+/// restarted by every chunk of PCM that reaches the ring. The sibling apps
+/// use the same 30 s.
+const STALL_CEILING: Duration = Duration::from_secs(30);
+/// How often a network read that is waiting for data looks at the ceiling.
+const STALL_POLL: Duration = Duration::from_millis(100);
+
+/// The stall ceiling of one attempt.
+///
+/// The HTTP read timeout only catches a server that sends nothing at all. A
+/// server that trickles a byte now and then, or sends bytes that never
+/// decode to audio, kept the session in `Buffering` or `Playing` in silence
+/// forever, and so did ffmpeg when it produced no output. Progress is PCM
+/// committed to the ring, so a device that stops taking audio without
+/// reporting an error is caught as well.
+#[derive(Clone)]
+struct StallWatch(Arc<StallState>);
+
+struct StallState {
+    armed: Instant,
+    ceiling: Duration,
+    /// Milliseconds from `armed` to the last progress.
+    last_progress_ms: AtomicU64,
+}
+
+impl StallWatch {
+    /// Starts the ceiling now, at the hand-off.
+    fn arm(ceiling: Duration) -> Self {
+        Self(Arc::new(StallState {
+            armed: Instant::now(),
+            ceiling,
+            last_progress_ms: AtomicU64::new(0),
+        }))
+    }
+
+    /// Records that audio reached the ring, restarting the ceiling.
+    fn progress(&self) {
+        let now = u64::try_from(self.0.armed.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.0.last_progress_ms.fetch_max(now, Ordering::Relaxed);
+    }
+
+    fn expired(&self) -> bool {
+        let last = Duration::from_millis(self.0.last_progress_ms.load(Ordering::Relaxed));
+        self.0.armed.elapsed().saturating_sub(last) >= self.0.ceiling
+    }
+
+    fn message(&self) -> String {
+        format!(
+            "stream stalled: no audio for {} s",
+            self.0.ceiling.as_secs_f32()
+        )
+    }
+
+    /// `Err` once the ceiling has passed without progress.
+    fn check(&self) -> Result<()> {
+        if self.expired() {
+            Err(anyhow!(self.message()))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// [`Self::check`] for the `Read` side.
+    fn check_io(&self) -> IoResult<()> {
+        if self.expired() {
+            Err(IoError::new(ErrorKind::TimedOut, self.message()))
+        } else {
+            Ok(())
         }
     }
 }
@@ -1884,9 +2058,10 @@ fn decode_loop(
     mut pcm_tx: PcmProducer,
     track_id: u32,
     output: &OutputTarget<'_>,
+    stall: &StallWatch,
 ) -> Result<()> {
     let mut resampler = Resampler::default();
-    while session.is_active() && !output.fault.is_set() {
+    while session.is_active() && !output.fault.is_set() && !stall.expired() {
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
@@ -1919,12 +2094,18 @@ fn decode_loop(
         // outruns the network so the ring keeps running dry.
         let resampled =
             resampler.process(&remixed, output.channels, input_rate, output.sample_rate)?;
-        if !pcm_tx.push(&resampled, || session.is_active() && !output.fault.is_set()) {
+        if !pcm_tx.push(&resampled, || {
+            session.is_active() && !output.fault.is_set() && !stall.expired()
+        }) {
             break;
+        }
+        if !resampled.is_empty() {
+            stall.progress();
         }
     }
 
-    output.fault.check()
+    output.fault.check()?;
+    stall.check()
 }
 
 fn select_output_config(device: &cpal::Device) -> Result<cpal::StreamConfig> {
@@ -2089,6 +2270,8 @@ struct ChannelSource {
     chunk_offset: usize,
     /// A network failure, repeated on every read once it has been seen.
     failure: Option<(ErrorKind, String)>,
+    /// Fails reads once the attempt has gone too long without audio.
+    stall: Option<StallWatch>,
 }
 
 impl ChannelSource {
@@ -2107,6 +2290,34 @@ impl ChannelSource {
             current_chunk: None,
             chunk_offset: 0,
             failure: None,
+            stall: None,
+        }
+    }
+
+    /// Fails reads with `TimedOut` once `stall` expires, also while a read
+    /// is waiting for the network. Without it a server that trickles bytes,
+    /// or sends bytes that never decode, keeps the decoder reading forever.
+    fn watch_stall(mut self, stall: StallWatch) -> Self {
+        self.stall = Some(stall);
+        self
+    }
+
+    /// The next network chunk, or `None` once the sender is gone.
+    fn recv(&self) -> IoResult<Option<IoResult<Bytes>>> {
+        let rx = self
+            .rx
+            .lock()
+            .map_err(|_| IoError::other("receiver lock poisoned"))?;
+        let Some(stall) = &self.stall else {
+            return Ok(rx.recv().ok());
+        };
+        loop {
+            stall.check_io()?;
+            match rx.recv_timeout(STALL_POLL) {
+                Ok(item) => return Ok(Some(item)),
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => return Ok(None),
+            }
         }
     }
 
@@ -2122,14 +2333,15 @@ impl ChannelSource {
                 return Err(IoError::new(*kind, message.clone()));
             }
 
-            let next = match self.prebuffered_chunks.pop_front() {
-                Some(item) => Some(item),
-                None => self
-                    .rx
-                    .lock()
-                    .map_err(|_| IoError::other("receiver lock poisoned"))?
-                    .recv()
-                    .ok(),
+            let next = match self.stall.as_ref().map(StallWatch::check_io) {
+                Some(Err(error)) => Some(Err(error)),
+                _ => match self.prebuffered_chunks.pop_front() {
+                    Some(item) => Some(item),
+                    None => match self.recv() {
+                        Ok(next) => next,
+                        Err(error) => Some(Err(error)),
+                    },
+                },
             };
 
             match next {
@@ -2417,7 +2629,9 @@ pub mod fuzzing {
         let session = session();
         let (rx, prebuffer) = channel_of(chunks, 0);
         drop(prebuffer);
-        let Ok(mut track) = open_symphonia_decoder(session, rx, content_type, icy_interval) else {
+        let stall = StallWatch::arm(STALL_CEILING);
+        let Ok(mut track) = open_symphonia_decoder(session, rx, content_type, icy_interval, &stall)
+        else {
             return Decoded {
                 samples: 0,
                 finite: true,
@@ -2461,6 +2675,7 @@ pub mod fuzzing {
                 sample_rate: device.sample_rate,
                 fault: &fault,
             },
+            &stall,
         );
         let (samples, finite, _consumer) = drain.join().unwrap_or((0, true, None));
         Decoded {
@@ -2551,8 +2766,9 @@ pub mod fuzzing {
             .unwrap_or_default()
     }
 
-    pub fn parse_icy_metaint(value: Option<&str>) -> Option<usize> {
-        super::parse_icy_metaint(value)
+    /// Parses the `icy-metaint` values of one response, in header order.
+    pub fn parse_icy_metaint(values: &[&[u8]]) -> Option<usize> {
+        super::parse_icy_metaint(values.iter().copied())
     }
 
     /// 0 Symphonia, 1 elementary AAC, 2 seekable MP4.
@@ -2784,43 +3000,82 @@ mod tests {
     }
 
     #[test]
-    fn redacts_query_string_and_userinfo_from_stream_urls() {
-        assert_eq!(
-            redact_stream_url("https://example.com/live/channel.aac?token=abc"),
-            "https://example.com/live/channel.aac"
-        );
-        assert_eq!(
-            redact_stream_url("https://user:s3cret@example.com:8000/stream"),
-            "https://example.com:8000/stream"
-        );
-        assert_eq!(
-            redact_stream_url("https://user:s3cret@example.com/live.mp3?token=abc&sig=def"),
-            "https://example.com/live.mp3"
-        );
-        assert_eq!(
-            redact_stream_url("http://token@127.0.0.1:9/a"),
-            "http://127.0.0.1:9/a"
-        );
-        assert_eq!(
-            redact_stream_url("http://user:pw@[::1]:8080/live?token=abc"),
-            "http://[::1]:8080/live"
-        );
-        // '@' in the path is not userinfo.
-        assert_eq!(
-            redact_stream_url("https://example.com/user@name?x=1"),
-            "https://example.com/user@name"
-        );
+    fn redacts_stream_urls_to_scheme_host_and_port() {
+        for (url, origin) in [
+            (
+                "https://example.com/live/channel.aac?token=abc",
+                "https://example.com",
+            ),
+            (
+                "https://user:s3cret@example.com:8000/stream",
+                "https://example.com:8000",
+            ),
+            (
+                "https://user:s3cret@example.com/live.mp3?token=abc&sig=def",
+                "https://example.com",
+            ),
+            ("http://token@127.0.0.1:9/a", "http://127.0.0.1:9"),
+            (
+                "http://user:pw@[::1]:8080/live?token=abc",
+                "http://[::1]:8080",
+            ),
+            // '@' in the path is not userinfo, and the path goes anyway.
+            ("https://example.com/user@name?x=1", "https://example.com"),
+            // Tokens in the path, the fragment, or after a backslash, which
+            // URL parsers read as a slash.
+            (
+                "https://radio.example/listen/SECRETKEY/stream.mp3",
+                "https://radio.example",
+            ),
+            ("http://radio.example#SECRET", "http://radio.example"),
+            ("http://radio.example\\SECRET", "http://radio.example"),
+            // Scheme and host case, and a default port, are normalised.
+            (
+                "HTTPS://Radio.Example:443/a?t=SECRET",
+                "https://radio.example",
+            ),
+        ] {
+            assert_eq!(redact_stream_url(url), origin, "{url}");
+        }
         let once = redact_stream_url("https://user:pw@h/a?t=1");
         assert_eq!(redact_stream_url(&once), once);
+
+        // Not an absolute URL: `user:pw@host` parses as scheme `user`, and
+        // the old redaction returned it whole, password included.
+        for url in [
+            "user:pw@radio.example/a?t=SECRET",
+            "radio.example/SECRET",
+            "",
+            "http://",
+        ] {
+            assert_eq!(redact_stream_url(url), HIDDEN_URL, "{url}");
+        }
 
         let embedded = "request failed for stream URL: https://user:pw@h/a?token=abc: error sending request for url (https://user:pw@h/a?token=abc)";
         let redacted = redact_urls_in_text(embedded);
         assert_eq!(
             redacted,
-            "request failed for stream URL: https://h/a: error sending request for url (https://h/a)"
+            "request failed for stream URL: https://h: error sending request for url (https://h)"
         );
         assert!(!redacted.contains("pw"));
         assert!(!redacted.contains("token"));
+    }
+
+    #[test]
+    fn redacts_urls_in_any_letter_case() {
+        // `str::find("http://")` missed these.
+        assert_eq!(
+            redact_urls_in_text("failed: HTTP://user:pw@h/listen/SECRET?t=SECRET: closed"),
+            "failed: http://h: closed"
+        );
+        assert_eq!(
+            redact_urls_in_text("see (HtTpS://h/SECRET) or https://g/SECRET"),
+            "see (https://h) or https://g"
+        );
+        assert_eq!(
+            redact_urls_in_text("café https://h/é?t=1 ok"),
+            "café https://h ok"
+        );
     }
 
     #[test]
@@ -2986,12 +3241,59 @@ mod tests {
     }
 
     #[test]
+    fn icy_metaint_takes_only_one_to_fifteen_ascii_digits() {
+        let one = |value: &[u8]| parse_icy_metaint([value]);
+        // `str::parse::<usize>` took all of these.
+        for value in [
+            &b"+16"[..],
+            b"0016000000000000",
+            b"9999999999999999",
+            b"18446744073709551615",
+            "\u{a0}16".as_bytes(),
+            b"\n16",
+            b"16\r",
+            b"\x0b16",
+        ] {
+            assert_eq!(one(value), None, "{:?}", String::from_utf8_lossy(value));
+        }
+        for value in [
+            &b"-16"[..],
+            b"0x10",
+            b"1.6e1",
+            b"16.0",
+            b"0b10000",
+            b"1 6",
+            b"",
+            b" \t ",
+            "\u{661}\u{666}".as_bytes(),
+            "\u{ff11}\u{ff16}".as_bytes(),
+        ] {
+            assert_eq!(one(value), None, "{:?}", String::from_utf8_lossy(value));
+        }
+        assert_eq!(one(b"16"), Some(16));
+        assert_eq!(one(b"\t 16 \t"), Some(16));
+        assert_eq!(one(b"0000000000016"), Some(16));
+        assert_eq!(one(b"999999999999999"), Some(999_999_999_999_999));
+    }
+
+    #[test]
+    fn repeated_icy_metaint_headers_must_agree() {
+        assert_eq!(parse_icy_metaint([&b"16000"[..], b"16000"]), Some(16000));
+        assert_eq!(parse_icy_metaint([&b"16000"[..], b" 016000"]), Some(16000));
+        // The first header used to win.
+        assert_eq!(parse_icy_metaint([&b"16000"[..], b"8192"]), None);
+        assert_eq!(parse_icy_metaint([&b"16000"[..], b"+16000"]), None);
+        assert_eq!(parse_icy_metaint([&b"0"[..], b"16000"]), None);
+    }
+
+    #[test]
     fn icy_metaint_zero_means_no_metadata() {
-        assert_eq!(parse_icy_metaint(Some("0")), None);
-        assert_eq!(parse_icy_metaint(Some("16000")), Some(16000));
-        assert_eq!(parse_icy_metaint(Some(" 8192 ")), Some(8192));
-        assert_eq!(parse_icy_metaint(Some("not a number")), None);
-        assert_eq!(parse_icy_metaint(None), None);
+        let one = |value: &str| parse_icy_metaint([value.as_bytes()]);
+        assert_eq!(one("0"), None);
+        assert_eq!(one("16000"), Some(16000));
+        assert_eq!(one(" 8192 "), Some(8192));
+        assert_eq!(one("not a number"), None);
+        assert_eq!(parse_icy_metaint(std::iter::empty()), None);
 
         let mut source = source_from_chunks(&[b"\x00\x00\x00AUDIO"], Some(0), 0);
         assert_eq!(read_in_steps(&mut source, 4096), b"\x00\x00\x00AUDIO");
@@ -3590,11 +3892,13 @@ mod tests {
         // The fixture is one second. The ring is sized so the decoder can
         // finish without a callback draining it.
         let (pcm_tx, mut pcm_rx) = pcm_queue(48_000 * 2 * 8);
+        let stall = StallWatch::arm(STALL_CEILING);
         let result = open_symphonia_decoder(
             session,
             rx,
             stream.content_type.as_deref(),
             stream.icy_interval,
+            &stall,
         )
         .and_then(|mut track| {
             decode_loop(
@@ -3608,6 +3912,7 @@ mod tests {
                     sample_rate: 48_000,
                     fault: &OutputFault::default(),
                 },
+                &stall,
             )
         });
         let _ = RUNTIME.block_on(producer);
@@ -3823,10 +4128,8 @@ mod tests {
 
         let text = err.to_string();
         assert!(text.contains("request failed for stream URL"), "{text}");
-        assert!(
-            text.contains(&format!("http://{address}/live.mp3")),
-            "{text}"
-        );
+        assert!(text.contains(&format!("http://{address}")), "{text}");
+        assert!(!text.contains("live.mp3"), "{text}");
         assert!(!text.contains("s3cret"), "{text}");
         assert!(!text.contains("supersecret"), "{text}");
         assert!(!text.contains('?'), "{text}");
@@ -3841,17 +4144,17 @@ mod tests {
         let text = "error sending request for url (https://h/a?sig=ab)SECRET)";
         assert_eq!(
             redact_urls_in_text(text),
-            "error sending request for url (https://h/a)"
+            "error sending request for url (https://h)"
         );
         let text = "error sending request for url (https://h/a?t=(x)SECRET): connection refused";
         assert_eq!(
             redact_urls_in_text(text),
-            "error sending request for url (https://h/a): connection refused"
+            "error sending request for url (https://h): connection refused"
         );
         // A URL in prose still ends at its closing parenthesis.
         assert_eq!(
             redact_urls_in_text("see (https://h/a?t=1), then retry"),
-            "see (https://h/a), then retry"
+            "see (https://h), then retry"
         );
     }
 
@@ -3872,10 +4175,8 @@ mod tests {
         end_test_session();
 
         let text = format!("{err:#}");
-        assert!(
-            text.contains(&format!("http://{address}/live.mp3")),
-            "{text}"
-        );
+        assert!(text.contains(&format!("http://{address}")), "{text}");
+        assert!(!text.contains("live.mp3"), "{text}");
         assert!(!text.contains("SECRET"), "{text}");
         assert!(!text.contains("TAIL"), "{text}");
     }
@@ -3936,7 +4237,7 @@ mod tests {
 
         let text = format!("{err:#}");
         assert!(text.contains("404"), "{text}");
-        assert!(text.contains("/edge.mp3"), "{text}");
+        assert!(!text.contains("edge.mp3"), "{text}");
         assert!(!text.contains("SECRET"), "{text}");
         assert!(!text.contains("sig="), "{text}");
     }
@@ -4219,8 +4520,9 @@ mod tests {
         tx.send(Ok(Bytes::from_static(SINE_MP3)))
             .expect("queue fixture");
         drop(tx);
-        let mut track =
-            open_symphonia_decoder(session, rx, Some("audio/mpeg"), None).expect("probe fixture");
+        let stall = StallWatch::arm(STALL_CEILING);
+        let mut track = open_symphonia_decoder(session, rx, Some("audio/mpeg"), None, &stall)
+            .expect("probe fixture");
         let (pcm_tx, mut pcm_rx) = pcm_queue_with_capacity(1 << 20);
         let result = decode_loop(
             session,
@@ -4233,6 +4535,7 @@ mod tests {
                 sample_rate: 48_000,
                 fault: &OutputFault::default(),
             },
+            &stall,
         );
         end_test_session();
         result.expect("fixture decodes");
@@ -4280,8 +4583,9 @@ mod tests {
         tx.send(Ok(Bytes::from_static(SINE_MP3)))
             .expect("queue fixture");
         drop(tx);
-        let mut track =
-            open_symphonia_decoder(session, rx, Some("audio/mpeg"), None).expect("probe fixture");
+        let stall = StallWatch::arm(STALL_CEILING);
+        let mut track = open_symphonia_decoder(session, rx, Some("audio/mpeg"), None, &stall)
+            .expect("probe fixture");
         let (pcm_tx, pcm_rx) = pcm_queue_with_capacity(4_096);
         let fault = OutputFault::default();
         let stream_fault = fault.clone();
@@ -4298,6 +4602,7 @@ mod tests {
                     sample_rate: 48_000,
                     fault: &fault,
                 },
+                &stall,
             );
             let _ = done_tx.send(result.map_err(|error| error.to_string()));
         });
@@ -5002,7 +5307,11 @@ mod tests {
 
         let upstream = server.upstream_error().expect("upstream error recorded");
         assert!(upstream.contains("403"), "{upstream}");
-        assert!(upstream.contains("/live.m4a"), "{upstream}");
+        assert!(
+            upstream.contains(&format!("http://{address}")),
+            "{upstream}"
+        );
+        assert!(!upstream.contains("live.m4a"), "{upstream}");
         for needle in [QUERY_MARK, USERINFO_MARK, "sig="] {
             assert!(!upstream.contains(needle), "{upstream}");
         }
@@ -5033,5 +5342,229 @@ mod tests {
             }
         }
         end_test_session();
+    }
+
+    /// Serves `copies` of `SINE_MP3` as a live stream (no length), then sends one zero
+    /// byte every `trickle`, or nothing at all with `None`. Reports when the
+    /// client closed the connection.
+    fn serve_mp3_then_stall(
+        copies: usize,
+        trickle: Option<Duration>,
+    ) -> (String, Receiver<Instant>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("server address");
+        let (closed_tx, closed_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("accept");
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request);
+            let header = "HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(header.as_bytes());
+            for _ in 0..copies {
+                let _ = socket.write_all(SINE_MP3);
+            }
+            let _ = socket.flush();
+            match trickle {
+                Some(every) => {
+                    // A write fails once the client has closed and reset.
+                    let started = Instant::now();
+                    while started.elapsed() < Duration::from_secs(30) {
+                        std::thread::sleep(every);
+                        if socket.write_all(&[0]).is_err() {
+                            break;
+                        }
+                    }
+                }
+                None => {
+                    let _ = socket.set_read_timeout(Some(Duration::from_secs(30)));
+                    // The client sends nothing more, so a read returns only
+                    // when it closes.
+                    let _ = socket.read(&mut request);
+                }
+            }
+            let _ = closed_tx.send(Instant::now());
+        });
+        (format!("http://{address}/live.mp3"), closed_rx)
+    }
+
+    /// Plays `url` through the Symphonia path as `stream_and_play_once`
+    /// does, minus the device, with a stall ceiling of `ceiling`. Returns
+    /// the result when it ends, or `None` if it is still running after 10 s.
+    fn play_until_stalled(session: Session, url: &str, ceiling: Duration) -> Option<Result<()>> {
+        let stream = RUNTIME
+            .block_on(open_http_stream(session, url))
+            .expect("open stream");
+        let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let stall = StallWatch::arm(ceiling);
+            // Room for the whole fixture, so only the network can stall.
+            let (pcm_tx, _pcm_rx) = pcm_queue(48_000 * 2 * 20);
+            let result = RUNTIME.block_on(play_then_close(producer, || {
+                let mut track = open_symphonia_decoder(
+                    session,
+                    rx,
+                    stream.content_type.as_deref(),
+                    None,
+                    &stall,
+                )?;
+                decode_loop(
+                    session,
+                    &mut *track.format,
+                    &mut *track.decoder,
+                    pcm_tx,
+                    track.track_id,
+                    &OutputTarget {
+                        channels: 2,
+                        sample_rate: 48_000,
+                        fault: &OutputFault::default(),
+                    },
+                    &stall,
+                )
+            }));
+            let _ = done_tx.send(result);
+        });
+        done_rx.recv_timeout(Duration::from_secs(10)).ok()
+    }
+
+    #[test]
+    fn a_trickling_stream_fails_once_the_stall_ceiling_passes() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        // A byte every 50 ms resets any read timeout, and never decodes.
+        // 16 copies (68 KiB) fill the 64 KiB prebuffer, so the probe
+        // starts at once and the stall comes while playing. With none, it
+        // comes during the 3 s prebuffer, before the probe.
+        for copies in [16, 0] {
+            let (url, closed) = serve_mp3_then_stall(copies, Some(Duration::from_millis(50)));
+            let started = Instant::now();
+            let result = play_until_stalled(session, &url, Duration::from_millis(500));
+            let elapsed = started.elapsed();
+
+            let result = result.expect("a trickling stream played on in silence");
+            let error = result.expect_err("a stalled stream is a failure, so it reconnects");
+            assert!(
+                format!("{error:#}").contains("stream stalled"),
+                "{copies}: {error:#}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "{copies}: took {elapsed:?}"
+            );
+            closed
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the stalled connection was closed");
+        }
+        end_test_session();
+    }
+
+    #[test]
+    fn a_stalled_attempt_closes_its_connection_at_once() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        // Nothing after the fixture: the producer waits on the body until the
+        // 20 s read timeout unless the attempt closes it.
+        let (url, closed) = serve_mp3_then_stall(16, None);
+        let result = play_until_stalled(session, &url, Duration::from_millis(300));
+        let ended = Instant::now();
+        let closed_at = closed.recv_timeout(Duration::from_secs(25));
+        cascadia_audio_stop();
+        end_test_session();
+
+        let result = result.expect("the attempt ended");
+        let error = result.expect_err("a stalled stream is a failure");
+        assert!(format!("{error:#}").contains("stream stalled"), "{error:#}");
+        let closed_at = closed_at.expect("the connection was closed");
+        assert!(
+            closed_at.saturating_duration_since(ended) < Duration::from_secs(2),
+            "the old connection stayed open {:?} after the attempt ended",
+            closed_at.saturating_duration_since(ended)
+        );
+    }
+
+    #[test]
+    fn audio_restarts_the_stall_ceiling() {
+        let stall = StallWatch::arm(Duration::from_millis(200));
+        for _ in 0..5 {
+            std::thread::sleep(Duration::from_millis(80));
+            stall.progress();
+            assert!(stall.check().is_ok());
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        let error = stall
+            .check()
+            .expect_err("no audio for longer than the ceiling");
+        assert!(error.to_string().contains("stream stalled"), "{error}");
+        // A stall is sticky in the reader too.
+        let (_tx, rx) = mpsc::sync_channel::<IoResult<Bytes>>(1);
+        let mut source = ChannelSource::new(rx, None, VecDeque::new()).watch_stall(stall);
+        let mut buffer = [0u8; 16];
+        for _ in 0..2 {
+            let error = source.read(&mut buffer).expect_err("stalled read");
+            assert_eq!(error.kind(), ErrorKind::TimedOut);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffmpeg_that_never_writes_audio_fails_the_prebuffer_wait() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let dir = std::env::temp_dir().join(format!("cawm-silent-ffmpeg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fake ffmpeg dir");
+        let program = dir.join("ffmpeg");
+        // Run with ffmpeg's arguments it sleeps, writing nothing. Run bare
+        // it exits, which the wait for ETXTBSY below relies on.
+        std::fs::write(
+            &program,
+            "#!/bin/sh\n[ \"$1\" = -hide_banner ] && exec sleep 30\nexit 0\n",
+        )
+        .expect("write fake ffmpeg");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake ffmpeg");
+        // Another test thread's fork can briefly hold the script open for
+        // writing (ETXTBSY). Wait until it runs.
+        for _ in 0..100 {
+            match Command::new(&program).status() {
+                Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+        // The stream stays open and sends nothing, as a trickle looks to
+        // ffmpeg between bytes.
+        let (_tx, rx) = mpsc::sync_channel::<IoResult<Bytes>>(1);
+        let mut ffmpeg = spawn_ffmpeg_aac(
+            session,
+            program.as_os_str(),
+            AacSource::Pipe {
+                rx,
+                icy_interval: None,
+            },
+            48_000,
+            2,
+        )
+        .expect("spawn fake ffmpeg");
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let stall = StallWatch::arm(Duration::from_millis(300));
+            let result =
+                wait_for_ffmpeg_prebuffer(session, &mut ffmpeg, &stall, u64::MAX, u64::MAX);
+            let _ = done_tx.send(result.map_err(|error| error.to_string()));
+            ffmpeg
+        });
+        let result = done_rx.recv_timeout(Duration::from_secs(5));
+        cascadia_audio_stop();
+        drop(waiter.join());
+        end_test_session();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let result = result.expect("the prebuffer wait never gave up on a silent ffmpeg");
+        let error = result.expect_err("a silent ffmpeg is a failure");
+        assert!(error.contains("stream stalled"), "{error}");
     }
 }
