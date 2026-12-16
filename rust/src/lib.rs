@@ -1289,7 +1289,12 @@ fn is_likely_aac(content_type: Option<&str>, url: &str, sniff: Option<&[u8]>) ->
         return true;
     }
 
-    let url_path = url.split('?').next().unwrap_or(url).to_ascii_lowercase();
+    // The fragment is not part of the path either, as in `is_mp4_url`.
+    let url_path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
     if url_path.ends_with(".aac")
         || url_path.ends_with(".aacp")
         || url_path.ends_with(".m4a")
@@ -2970,6 +2975,18 @@ mod tests {
             "https://example.com/stream",
             None
         ));
+    }
+
+    #[test]
+    fn an_aac_extension_before_a_fragment_is_aac() {
+        assert_eq!(
+            classify_probed_audio(None, "https://example.com/live.aac#t=1", None),
+            ProbedAudio::ElementaryAac
+        );
+        assert_eq!(
+            classify_probed_audio(None, "https://example.com/live.AACP#x?y", None),
+            ProbedAudio::ElementaryAac
+        );
     }
 
     #[test]

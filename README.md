@@ -60,7 +60,8 @@ CI executes the same commands in `.github/workflows/tests.yml`.
 `rust/fuzz` holds `cargo fuzz` targets for the code that reads what a
 stream server sends: ICY metadata stripping, the Symphonia probe and decode
 path (any device layout and rate, with the device unplugged partway),
-header sniffing, URL redaction in error messages, the loopback server's
+header sniffing (with the strict `icy-metaint` rule), URL redaction in
+error messages (exactly the origin survives), the loopback server's
 request parsing, the PCM ring, ffmpeg PCM
 framing and channel remixing, sample-rate conversion, the playback state
 machine, and the C ABI error copy. They call the crate through the
@@ -106,6 +107,18 @@ it a failure.
 - Automatic reconnect retries for transient stream failures
 - Native telemetry counters include decode stats plus underrun count, estimated
   buffered latency, and reconnect attempts
+- Stall ceiling: once a stream is handed to the decoder, an attempt that
+  puts no new audio in the output ring for 30 s fails and takes the
+  reconnect path. This catches a server that trickles bytes (which never
+  trips the 20 s read timeout), a stream that never decodes, ffmpeg that
+  writes nothing, and a device that stops taking audio without an error.
+- Error messages and the last error carry only the scheme, host and port of
+  a stream URL. Userinfo, path, query and fragment can hold tokens, so they
+  are dropped. Text that is not an absolute URL is replaced whole.
+- `icy-metaint` must be 1 to 15 ASCII digits (spaces or tabs around them),
+  and repeated headers must agree. Otherwise the stream is read without
+  metadata stripping. The engine skips ICY metadata blocks and does not
+  parse titles, so it never opens a second connection for them.
 
 ## Known limitations (deferred to full engine)
 - No pause, only stop
