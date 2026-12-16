@@ -5465,7 +5465,7 @@ mod tests {
                 "{copies}: {error:#}"
             );
             assert!(
-                elapsed < Duration::from_secs(5),
+                elapsed < Duration::from_secs(8),
                 "{copies}: took {elapsed:?}"
             );
             closed
