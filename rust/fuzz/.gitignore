@@ -1,0 +1,7 @@
+target/
+corpus/
+artifacts/
+coverage/
+logs/
+# Not tracked by Dependabot, so not committed either.
+Cargo.lock

@@ -9,6 +9,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Exposes `fuzzing`, the hooks the `cargo fuzz` targets in `fuzz/` call.
+fuzzing = []
+
 [dependencies]
 anyhow = "1"
 bytes = "1"

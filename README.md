@@ -56,6 +56,18 @@ dotnet test avalonia/CascadiaAudioMvp.Tests/CascadiaAudioMvp.Tests.csproj -c Rel
 
 CI executes the same commands in `.github/workflows/tests.yml`.
 
+## Fuzzing
+`rust/fuzz` holds `cargo fuzz` targets for the code that reads what a
+stream server sends: ICY metadata stripping, the Symphonia probe and decode
+path, header sniffing, URL redaction in error messages, the PCM ring, ffmpeg
+PCM framing and channel remixing, and the C ABI error copy. They call the
+crate through the `fuzzing` feature. CI does not run them.
+```bash
+cd rust
+cargo +nightly fuzz list
+cargo +nightly fuzz run -O -j 4 icy_stream -- -max_total_time=300
+```
+
 ## Initial coverage targets
 - Rust: cover helper and stream-buffering logic (`remix_channels`,
   `ChannelSource`, `prebuffer_stream`) plus C ABI smoke checks.

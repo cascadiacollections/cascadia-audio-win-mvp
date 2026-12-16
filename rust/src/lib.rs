@@ -383,11 +383,16 @@ impl PcmProducer {
     /// partial piece. Each piece is added to the playback counters before its
     /// length is published, so the callback never subtracts a piece that has
     /// not been counted.
+    ///
+    /// Pieces are at most [`MAX_PCM_PUSH`] samples and never longer than the
+    /// ring. The callback reads only published pieces, so a piece that could
+    /// not fit would wait forever for room it is itself holding.
     pub fn push(&mut self, samples: &[f32], mut active: impl FnMut() -> bool) -> bool {
         if samples.is_empty() {
             return true;
         }
-        for piece in samples.chunks(MAX_PCM_PUSH) {
+        let piece_len = MAX_PCM_PUSH.min(self.samples.buffer().capacity());
+        for piece in samples.chunks(piece_len) {
             if !self.push_piece(piece, &mut active) {
                 return false;
             }
@@ -650,8 +655,8 @@ pub extern "C" fn cascadia_audio_state() -> i32 {
 }
 
 /// Copies the last error message into `buffer` as a NUL-terminated UTF-8
-/// string, truncated to fit. Returns the number of bytes copied, excluding
-/// the terminator.
+/// string, truncated on a character boundary to fit. Returns the number of
+/// bytes copied, excluding the terminator.
 ///
 /// # Safety
 ///
@@ -664,7 +669,12 @@ pub unsafe extern "C" fn cascadia_audio_last_error(buffer: *mut u8, buffer_len: 
 
     let copied = if let Ok(lock) = LAST_ERROR.lock() {
         let bytes = lock.as_bytes();
-        let len = bytes.len().min(buffer_len.saturating_sub(1));
+        // Back up to a character boundary, so a truncated copy is still
+        // UTF-8 and the host does not decode half a character.
+        let mut len = bytes.len().min(buffer_len.saturating_sub(1));
+        while !lock.is_char_boundary(len) {
+            len -= 1;
+        }
         // SAFETY: the caller guarantees `buffer` holds `buffer_len` bytes,
         // and `len < buffer_len`.
         unsafe {
@@ -925,12 +935,24 @@ fn continues_url_after_paren(next: char) -> bool {
     !next.is_whitespace() && !matches!(next, ')' | '"' | '\'' | '<' | '>' | ':' | ',' | ';')
 }
 
-fn http_failure(prefix: &str, url: &str, err: impl std::fmt::Display) -> anyhow::Error {
+fn http_failure(prefix: &str, url: &str, err: &reqwest::Error) -> anyhow::Error {
     anyhow!(
         "{prefix}: {}: {}",
         redact_stream_url(url),
-        redact_request_url(&err.to_string(), url)
+        redact_http_error(&err.to_string(), url, err.url().map(reqwest::Url::as_str))
     )
+}
+
+/// Redacts a reqwest error message. reqwest quotes the URL the request
+/// ended on, which after a redirect is not `url`, so that URL is replaced
+/// whole as well before [`redact_request_url`].
+fn redact_http_error(text: &str, url: &str, error_url: Option<&str>) -> String {
+    match error_url {
+        Some(error_url) if !error_url.is_empty() => {
+            redact_request_url(&text.replace(error_url, &redact_stream_url(error_url)), url)
+        }
+        _ => redact_request_url(text, url),
+    }
 }
 
 /// Redacts `text`, which may quote the request `url` as given or as reqwest
@@ -1970,6 +1992,198 @@ fn prebuffer_stream(
     chunks
 }
 
+/// Entry points for the `cargo fuzz` targets in `fuzz/`. Not part of the C ABI.
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+#[allow(missing_docs, reason = "fuzz harness hooks, documented by the targets")]
+pub mod fuzzing {
+    use super::*;
+
+    /// One session for the whole fuzz process, so `is_active` holds.
+    fn session() -> Session {
+        static SESSION: LazyLock<Option<Session>> = LazyLock::new(|| {
+            PLAYING.store(false, Ordering::SeqCst);
+            Session::begin()
+        });
+        SESSION.unwrap_or(Session {
+            generation: GENERATION.load(Ordering::SeqCst),
+        })
+    }
+
+    /// A closed channel holding `chunks`, the first `prebuffered` of them
+    /// already taken off as a prebuffer.
+    type QueuedChunks = (Receiver<IoResult<Bytes>>, VecDeque<IoResult<Bytes>>);
+
+    fn channel_of(chunks: &[Vec<u8>], prebuffered: usize) -> QueuedChunks {
+        let (tx, rx) = mpsc::sync_channel(chunks.len() + 1);
+        let mut prebuffer = VecDeque::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let chunk = Ok(Bytes::copy_from_slice(chunk));
+            if index < prebuffered {
+                prebuffer.push_back(chunk);
+            } else {
+                let _ = tx.send(chunk);
+            }
+        }
+        (rx, prebuffer)
+    }
+
+    /// What a [`ChannelSource`] read loop returned.
+    pub struct IcyRead {
+        pub audio: Vec<u8>,
+        /// The error that ended the loop, if it was not a clean `Ok(0)`.
+        pub error: Option<ErrorKind>,
+        /// Whether a read after the end returned the same end again.
+        pub end_is_sticky: bool,
+    }
+
+    /// Reads `chunks` through [`ChannelSource`], cycling through
+    /// `read_sizes` (each at least 1) for the buffer length.
+    pub fn icy_read(
+        chunks: &[Vec<u8>],
+        prebuffered: usize,
+        icy_interval: Option<usize>,
+        read_sizes: &[usize],
+    ) -> IcyRead {
+        let (rx, prebuffer) = channel_of(chunks, prebuffered);
+        let mut source = ChannelSource::new(rx, icy_interval, prebuffer);
+        let mut audio = Vec::new();
+        let mut sizes = read_sizes.iter().copied().cycle();
+        let mut buffer = Vec::new();
+        loop {
+            let size = sizes.next().unwrap_or(4096).max(1);
+            buffer.resize(size, 0);
+            match source.read(&mut buffer) {
+                Ok(0) => {
+                    let again = matches!(source.read(&mut buffer), Ok(0));
+                    return IcyRead {
+                        audio,
+                        error: None,
+                        end_is_sticky: again,
+                    };
+                }
+                Ok(n) => audio.extend_from_slice(&buffer[..n]),
+                Err(error) => {
+                    let again = match source.read(&mut buffer) {
+                        Ok(0) => true,
+                        Err(next) => next.kind() == error.kind(),
+                        Ok(_) => false,
+                    };
+                    return IcyRead {
+                        audio,
+                        error: Some(error.kind()),
+                        end_is_sticky: again,
+                    };
+                }
+            }
+        }
+    }
+
+    /// Probes and decodes `chunks` with the Symphonia path, draining the PCM
+    /// ring on another thread. Returns the samples that reached the ring.
+    pub fn decode_stream(
+        chunks: &[Vec<u8>],
+        icy_interval: Option<usize>,
+        content_type: Option<&str>,
+    ) -> u64 {
+        let session = session();
+        let (rx, prebuffer) = channel_of(chunks, 0);
+        drop(prebuffer);
+        let Ok(mut track) = open_symphonia_decoder(session, rx, content_type, icy_interval) else {
+            return 0;
+        };
+        let (pcm_tx, mut pcm_rx) = pcm_queue_with_capacity(MAX_PCM_PUSH * 2);
+        let drain = std::thread::spawn(move || {
+            let mut output = vec![0.0f32; 4096];
+            let mut total = 0u64;
+            loop {
+                let fill = pcm_rx.copy_into(&mut output, 1.0);
+                total += fill.samples;
+                if fill.drained {
+                    return total;
+                }
+                if fill.samples == 0 {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let _ = decode_loop(
+            session,
+            &mut *track.format,
+            &mut *track.decoder,
+            pcm_tx,
+            track.track_id,
+            2,
+        );
+        drain.join().unwrap_or(0)
+    }
+
+    pub fn parse_icy_metaint(value: Option<&str>) -> Option<usize> {
+        super::parse_icy_metaint(value)
+    }
+
+    /// 0 Symphonia, 1 elementary AAC, 2 seekable MP4.
+    pub fn classify(content_type: Option<&str>, url: &str, sniff: Option<&[u8]>) -> u8 {
+        match classify_probed_audio(content_type, url, sniff) {
+            ProbedAudio::Symphonia => 0,
+            ProbedAudio::ElementaryAac => 1,
+            ProbedAudio::SeekableMp4 => 2,
+        }
+    }
+
+    pub fn redact_stream_url(url: &str) -> String {
+        super::redact_stream_url(url)
+    }
+
+    pub fn redact_urls_in_text(text: &str) -> String {
+        super::redact_urls_in_text(text)
+    }
+
+    pub fn redact_http_error(text: &str, url: &str, error_url: Option<&str>) -> String {
+        super::redact_http_error(text, url, error_url)
+    }
+
+    pub fn f32le_decode(pieces: &[&[u8]]) -> Vec<f32> {
+        let mut reader = F32leReader::default();
+        let mut samples = Vec::new();
+        for piece in pieces {
+            samples.extend(reader.decode(piece));
+        }
+        samples
+    }
+
+    pub fn remix_channels(
+        input: &[f32],
+        input_channels: usize,
+        output_channels: usize,
+    ) -> Vec<f32> {
+        super::remix_channels(input, input_channels, output_channels)
+    }
+
+    /// Stores `message` as the last error, as a failed session would.
+    pub fn set_last_error(message: &str) {
+        set_error(message);
+    }
+
+    /// Zeroes the playback counters the PCM ring updates.
+    pub fn reset_queue_counters() {
+        BUFFERED_SAMPLES.store(0, Ordering::SeqCst);
+        QUEUED_BUFFERS.store(0, Ordering::SeqCst);
+    }
+
+    /// Buffered samples and queued chunks, as the telemetry reports them.
+    pub fn queue_counters() -> (u64, u64) {
+        (
+            BUFFERED_SAMPLES.load(Ordering::SeqCst),
+            QUEUED_BUFFERS.load(Ordering::SeqCst),
+        )
+    }
+
+    pub fn fill_samples(fill: &CallbackFill) -> (u64, bool, bool) {
+        (fill.samples, fill.gap, fill.drained)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2400,6 +2614,8 @@ mod tests {
         let _restore = restore_queue_counters();
         let active = Arc::new(AtomicBool::new(true));
         let (mut producer, mut consumer) = pcm_queue_with_capacity(64);
+        // Fill the ring, so the next push waits with nothing published.
+        assert!(producer.push(&[0.5; 64], || true));
         let still_active = Arc::clone(&active);
         let started = Instant::now();
         let producer_thread = std::thread::spawn(move || {
@@ -2414,10 +2630,49 @@ mod tests {
             "producer stayed blocked after stop"
         );
 
-        let mut output = vec![0.5f32; 64];
+        let mut output = vec![0.0f32; 128];
         let fill = consumer.copy_into(&mut output, 1.0);
-        assert_eq!(fill.samples, 0);
-        assert!(output.iter().all(|&sample| sample == 0.0));
+        assert_eq!(fill.samples, 64);
+        assert!(output[..64].iter().all(|&sample| sample == 0.5));
+        assert!(output[64..].iter().all(|&sample| sample == 0.0));
+    }
+
+    /// Found by the `pcm_queue` fuzz target: a 77-sample push into the
+    /// 2-sample ring `pcm_queue_with_capacity(0)` makes. The callback reads
+    /// only published pieces, so a piece longer than the ring waited forever
+    /// for room it was holding itself.
+    #[test]
+    fn a_chunk_longer_than_the_ring_still_reaches_the_callback() {
+        let _guard = lock_global_state();
+        let _restore = restore_queue_counters();
+        set_queue_counters(0, 0);
+        let (mut producer, mut consumer) = pcm_queue_with_capacity(0);
+        let samples: Vec<f32> = (0..77).map(|i| i as f32).collect();
+        let expected = samples.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let producer_stop = Arc::clone(&stop);
+        let producer_thread = std::thread::spawn(move || {
+            producer.push(&samples, || !producer_stop.load(Ordering::Relaxed))
+        });
+
+        let started = Instant::now();
+        let mut played = Vec::new();
+        let mut output = [0.0f32; 3];
+        loop {
+            let fill = consumer.fill_output(&mut output, 1.0, 48_000, 2);
+            played.extend_from_slice(&output[..fill.samples as usize]);
+            if fill.drained {
+                break;
+            }
+            if started.elapsed() > Duration::from_secs(5) {
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(producer_thread.join().expect("producer thread"));
+        assert_eq!(played, expected);
+        assert_eq!(queue_counters(), (0, 0));
     }
 
     #[test]
@@ -3133,6 +3388,67 @@ mod tests {
         );
         assert!(!text.contains("SECRET"), "{text}");
         assert!(!text.contains("TAIL"), "{text}");
+    }
+
+    #[test]
+    fn last_error_truncates_on_a_character_boundary() {
+        let _guard = lock_global_state();
+        set_error("stream failed: caf\u{e9}");
+        let mut buffer = [0xAAu8; 20];
+        // Room for 19 bytes: all of "stream failed: caf" and the first byte
+        // of the two-byte "é".
+        // SAFETY: `buffer` is valid for writes of its length.
+        let copied = unsafe { cascadia_audio_last_error(buffer.as_mut_ptr(), buffer.len()) };
+        end_test_session();
+
+        let copied = usize::try_from(copied).expect("length");
+        assert_eq!(&buffer[..copied], b"stream failed: caf");
+        assert_eq!(buffer[copied], 0);
+    }
+
+    /// Redirects the first request to `location` and answers the second
+    /// with 404.
+    fn serve_redirect_then_404(location: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("server address");
+        let location = location.replace("{address}", &address.to_string());
+        std::thread::spawn(move || {
+            let responses = [
+                format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+            ];
+            for response in responses {
+                let Ok((mut socket, _)) = listener.accept() else {
+                    return;
+                };
+                let mut request = [0u8; 4096];
+                let _ = socket.read(&mut request);
+                let _ = socket.write_all(response.as_bytes());
+                let _ = socket.flush();
+            }
+        });
+        format!("http://{address}/live.mp3")
+    }
+
+    #[test]
+    fn http_errors_omit_a_token_in_the_redirected_url() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        // reqwest quotes the URL it ended on, not the one requested. A `)`
+        // followed by `,` ends a URL for the general pass, so only matching
+        // that URL whole keeps the rest of the token out.
+        let url = serve_redirect_then_404("http://{address}/edge.mp3?sig=ab),SECRET");
+        let err = match RUNTIME.block_on(open_http_stream(session, &url)) {
+            Err(err) => err,
+            Ok(_) => panic!("expected the redirected request to fail"),
+        };
+        end_test_session();
+
+        let text = format!("{err:#}");
+        assert!(text.contains("404"), "{text}");
+        assert!(text.contains("/edge.mp3"), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+        assert!(!text.contains("sig="), "{text}");
     }
 
     /// Accepts one connection, reads the request, and never responds.

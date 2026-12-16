@@ -1,0 +1,67 @@
+[package]
+name = "cascadia-audio-win-mvp-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+cascadia-audio-win-mvp = { path = "..", features = ["fuzzing"] }
+libfuzzer-sys = "0.4"
+url = "2"
+
+# Keep the fuzz crate out of any parent workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "icy_stream"
+path = "fuzz_targets/icy_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stream_decode"
+path = "fuzz_targets/stream_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "redact"
+path = "fuzz_targets/redact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sniff"
+path = "fuzz_targets/sniff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pcm_queue"
+path = "fuzz_targets/pcm_queue.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "pcm_convert"
+path = "fuzz_targets/pcm_convert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "last_error"
+path = "fuzz_targets/last_error.rs"
+test = false
+doc = false
+bench = false
