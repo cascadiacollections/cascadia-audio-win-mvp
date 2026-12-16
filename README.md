@@ -60,7 +60,8 @@ CI executes the same commands in `.github/workflows/tests.yml`.
 `rust/fuzz` holds `cargo fuzz` targets for the code that reads what a
 stream server sends: ICY metadata stripping, the Symphonia probe and decode
 path (any device layout and rate, with the device unplugged partway),
-header sniffing, URL redaction in error messages, the PCM ring, ffmpeg PCM
+header sniffing, URL redaction in error messages, the loopback server's
+request parsing, the PCM ring, ffmpeg PCM
 framing and channel remixing, sample-rate conversion, the playback state
 machine, and the C ABI error copy. They call the crate through the
 `fuzzing` feature. CI does not run them.
@@ -75,6 +76,23 @@ cargo +nightly fuzz run -O -j 4 icy_stream -- -max_total_time=300
   `ChannelSource`, `prebuffer_stream`) plus C ABI smoke checks.
 - .NET: cover managed host service interactions (`AudioService`) without UI
   automation.
+
+## How ffmpeg gets AAC
+A process's command line is visible to other processes: to every local user
+on Linux, and to the same user and administrators on Windows. Stream URLs
+can carry tokens, so ffmpeg never gets the stream URL, a header or a user
+agent as an argument.
+- Elementary AAC (`.aac`, `.aacp`, ADTS, `audio/aac*`): the engine opens the
+  stream and pipes the body to ffmpeg's stdin (`-i pipe:0`).
+- MP4 (`.m4a`, `.mp4`, `audio/mp4`, or a first `ftyp`/`styp`/`moov`/`moof`
+  box): ffmpeg has to seek, which a pipe cannot do. The engine serves the
+  stream on `127.0.0.1`, on a random port under a random 256-bit path, and
+  fetches each of ffmpeg's requests, byte range included, from the real URL.
+  ffmpeg's command line shows only that loopback URL. A local process that
+  reads it can fetch the same audio until the session stops, when the server
+  closes; it never sees the token. Symphonia's MP4 reader was not used
+  because its AAC decoder is LC only and refuses HE-AAC, which ffmpeg is
+  here for.
 
 ## Known failure mode to watch for
 The AAC path now uses FFmpeg so it can handle HE-AAC and ADTS framing, but

@@ -18,10 +18,12 @@ anyhow = "1"
 bytes = "1"
 cpal = "0.18"
 futures = "0.3"
+# The secret path of the loopback server that serves MP4 streams to ffmpeg.
+getrandom = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["stream", "rustls-tls"] }
 rtrb = "0.4.1"
 symphonia = { version = "0.6", features = ["mp3", "aac", "ogg"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [profile.release]
 opt-level = 3
