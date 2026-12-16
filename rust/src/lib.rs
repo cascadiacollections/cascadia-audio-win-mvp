@@ -4368,9 +4368,10 @@ mod tests {
     const SINE_AAC: &[u8] = include_bytes!("../tests/fixtures/sine-1s.aac");
     const SINE_M4A_MOOV_AT_END: &[u8] = include_bytes!("../tests/fixtures/sine-1s-moov-at-end.m4a");
     const SINE_M4A_FASTSTART: &[u8] = include_bytes!("../tests/fixtures/sine-1s-faststart.m4a");
-    /// Marks every secret part of the test stream URLs.
-    const TOKEN: &str = "SECRETTOKEN";
-    const PASSWORD: &str = "s3cretPW";
+    /// Marks the query and userinfo of the test stream URLs, which must
+    /// never reach ffmpeg's arguments or an error.
+    const QUERY_MARK: &str = "QUERYMARK";
+    const USERINFO_MARK: &str = "USERINFOMARK";
 
     /// A request a [`serve_ranges`] server received: its request line, and
     /// its `Range` and `Authorization` values.
@@ -4471,8 +4472,8 @@ mod tests {
     }
 
     /// A stream URL with a password and a token, at `path` on `address`.
-    fn secret_url(address: std::net::SocketAddr, path: &str) -> String {
-        format!("http://listener:{PASSWORD}@{address}{path}?token={TOKEN}&sig=abc")
+    fn marked_url(address: std::net::SocketAddr, path: &str) -> String {
+        format!("http://listener:{USERINFO_MARK}@{address}{path}?token={QUERY_MARK}&sig=abc")
     }
 
     /// Sends one GET to `url` with `extra` header lines. Returns the status
@@ -4505,9 +4506,19 @@ mod tests {
         (status, head, response[split..].to_vec())
     }
 
-    fn assert_no_secret(text: &str, upstream: std::net::SocketAddr) {
-        for secret in [TOKEN, "token=", "sig=", "?", PASSWORD, "listener", "@"] {
-            assert!(!text.contains(secret), "{secret:?} leaked in {text:?}");
+    fn assert_unmarked(text: &str, upstream: std::net::SocketAddr) {
+        // Messages name what leaked by index, not by value.
+        let needles = [
+            QUERY_MARK,
+            "token=",
+            "sig=",
+            "?",
+            USERINFO_MARK,
+            "listener",
+            "@",
+        ];
+        for (index, needle) in needles.into_iter().enumerate() {
+            assert!(!text.contains(needle), "needle {index} leaked in {text:?}");
         }
         assert!(
             !text.contains(&upstream.to_string()),
@@ -4647,7 +4658,7 @@ mod tests {
         ];
         for (path, content_type, body, loopback) in cases {
             let (address, seen) = serve_ranges(body, content_type, None);
-            let url = secret_url(address, path);
+            let url = marked_url(address, path);
             let route = RUNTIME
                 .block_on(open_route(session, &url))
                 .unwrap_or_else(|err| panic!("{path} {content_type}: {err:#}"));
@@ -4665,18 +4676,18 @@ mod tests {
             }
 
             let context = format!("{path} {content_type}: {argv:?}");
-            assert_no_secret(&argv.join(" "), address);
+            assert_unmarked(&argv.join(" "), address);
             let input = ffmpeg_input(&argv);
             if loopback {
                 let loopback_url = loopback_url.expect(&context);
                 assert_eq!(input, loopback_url, "{context}");
-                let secret = input
+                let path_hex = input
                     .strip_prefix("http://127.0.0.1:")
                     .and_then(|rest| rest.split_once('/'))
-                    .map(|(_, secret)| secret)
+                    .map(|(_, path)| path)
                     .expect(&context);
-                assert_eq!(secret.len(), 64, "{context}");
-                assert!(secret.bytes().all(|b| b.is_ascii_hexdigit()), "{context}");
+                assert_eq!(path_hex.len(), 64, "{context}");
+                assert!(path_hex.bytes().all(|b| b.is_ascii_hexdigit()), "{context}");
             } else {
                 assert!(loopback_url.is_none(), "{context}");
                 assert_eq!(input, "pipe:0", "{context}");
@@ -4689,7 +4700,7 @@ mod tests {
             if probed {
                 assert!(
                     seen.first()
-                        .is_some_and(|request| request.line.contains(TOKEN)),
+                        .is_some_and(|request| request.line.contains(QUERY_MARK)),
                     "{context}: {seen:?}"
                 );
             }
@@ -4698,7 +4709,7 @@ mod tests {
         // MP3 never starts ffmpeg.
         let (address, _) = serve_ranges(SINE_MP3.to_vec(), "audio/mpeg", None);
         let route = RUNTIME
-            .block_on(open_route(session, &secret_url(address, "/live.mp3")))
+            .block_on(open_route(session, &marked_url(address, "/live.mp3")))
             .expect("open mp3");
         assert!(matches!(route, StreamRoute::Symphonia(_)));
         drop(route);
@@ -4810,7 +4821,7 @@ mod tests {
         let session = begin_test_session();
         let body = with_free_box_before_moov(SINE_M4A_MOOV_AT_END, 2 * 1024 * 1024);
         let (address, seen) = serve_ranges(body, "audio/mp4", None);
-        let url = secret_url(address, "/podcast/episode.m4a");
+        let url = marked_url(address, "/podcast/episode.m4a");
         let Ok(StreamRoute::Ffmpeg { source, .. }) = RUNTIME.block_on(open_route(session, &url))
         else {
             panic!("an .m4a URL goes to ffmpeg");
@@ -4849,7 +4860,7 @@ mod tests {
                 request.line.starts_with("GET /podcast/episode.m4a?token="),
                 "{request:?}"
             );
-            assert!(request.line.contains(TOKEN), "{request:?}");
+            assert!(request.line.contains(QUERY_MARK), "{request:?}");
             assert!(
                 request
                     .authorization
@@ -4881,7 +4892,7 @@ mod tests {
         let _guard = lock_global_state();
         let session = begin_test_session();
         let (address, seen) = serve_ranges(SINE_M4A_FASTSTART.to_vec(), "audio/mp4", None);
-        let url = secret_url(address, "/stream");
+        let url = marked_url(address, "/stream");
         let Ok(StreamRoute::Ffmpeg { source, .. }) = RUNTIME.block_on(open_route(session, &url))
         else {
             panic!("audio/mp4 goes to ffmpeg");
@@ -4903,7 +4914,7 @@ mod tests {
         // reads while probing a pipe, about two seconds, so one second
         // would decode to nothing.
         let (address, seen) = serve_ranges(SINE_AAC.repeat(10), "audio/aac", None);
-        let url = secret_url(address, "/live/channel.aac");
+        let url = marked_url(address, "/live/channel.aac");
         let Ok(StreamRoute::Ffmpeg { source, producer }) =
             RUNTIME.block_on(open_route(session, &url))
         else {
@@ -4929,17 +4940,17 @@ mod tests {
         let body: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
         let (address, seen) = serve_ranges(body.clone(), "audio/mp4", None);
         let server =
-            LoopbackServer::start(session, &secret_url(address, "/a.m4a")).expect("start server");
+            LoopbackServer::start(session, &marked_url(address, "/a.m4a")).expect("start server");
         let url = server.local_url().to_owned();
-        let (base, secret) = url.rsplit_once('/').expect("path");
+        let (base, path_hex) = url.rsplit_once('/').expect("path");
 
         let (status, _, _) = loopback_get(&format!("{base}/"), "GET", "");
         assert_eq!(status, 404);
-        let mut wrong = secret.to_owned();
-        wrong.replace_range(..1, if secret.starts_with('0') { "1" } else { "0" });
+        let mut wrong = path_hex.to_owned();
+        wrong.replace_range(..1, if path_hex.starts_with('0') { "1" } else { "0" });
         let (status, _, _) = loopback_get(&format!("{base}/{wrong}"), "GET", "");
         assert_eq!(status, 404);
-        let (status, _, _) = loopback_get(&format!("{url}?{TOKEN}"), "GET", "");
+        let (status, _, _) = loopback_get(&format!("{url}?{QUERY_MARK}"), "GET", "");
         assert_eq!(status, 404);
         let (status, _, _) = loopback_get(&url, "POST", "");
         assert_eq!(status, 405);
@@ -4961,7 +4972,7 @@ mod tests {
         let (status, head, served) = loopback_get(&url, "GET", "Range: bytes=10000-\r\n");
         assert_eq!(status, 416, "{head}");
         assert!(served.is_empty());
-        assert_no_secret(&head, address);
+        assert_unmarked(&head, address);
 
         let seen = seen.lock().expect("seen lock").clone();
         let ranges: Vec<_> = seen.iter().map(|r| r.range.clone()).collect();
@@ -4983,17 +4994,17 @@ mod tests {
         let _guard = lock_global_state();
         let session = begin_test_session();
         let (address, _) = serve_ranges(Vec::new(), "audio/mp4", Some("403 Forbidden"));
-        let server = LoopbackServer::start(session, &secret_url(address, "/live.m4a"))
+        let server = LoopbackServer::start(session, &marked_url(address, "/live.m4a"))
             .expect("start server");
         let (status, head, _) = loopback_get(server.local_url(), "GET", "");
         assert_eq!(status, 502, "{head}");
-        assert_no_secret(&head, address);
+        assert_unmarked(&head, address);
 
         let upstream = server.upstream_error().expect("upstream error recorded");
         assert!(upstream.contains("403"), "{upstream}");
         assert!(upstream.contains("/live.m4a"), "{upstream}");
-        for secret in [TOKEN, PASSWORD, "sig="] {
-            assert!(!upstream.contains(secret), "{upstream}");
+        for needle in [QUERY_MARK, USERINFO_MARK, "sig="] {
+            assert!(!upstream.contains(needle), "{upstream}");
         }
 
         #[cfg(unix)]
@@ -5017,8 +5028,8 @@ mod tests {
             assert!(message.contains("403"), "{message}");
             set_error(&message);
             let reported = LAST_ERROR.lock().expect("error lock").clone();
-            for secret in [TOKEN, PASSWORD, "sig="] {
-                assert!(!reported.contains(secret), "{reported}");
+            for needle in [QUERY_MARK, USERINFO_MARK, "sig="] {
+                assert!(!reported.contains(needle), "{reported}");
             }
         }
         end_test_session();
