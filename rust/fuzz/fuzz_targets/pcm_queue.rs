@@ -32,7 +32,11 @@ fn run(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         .map(|size| usize::from(size % 8192).max(1))
         .collect();
     let total: usize = chunks.iter().sum();
-    if total > MAX_TOTAL {
+    // A full ring makes the producer sleep 1 ms, so a 2-sample ring moving
+    // millions of samples took 10-20 s a run (3 runs/s) without being
+    // stuck. The engine's rings hold at least two 16 Ki pushes. Bound the
+    // number of ring-fulls instead of skipping tiny rings.
+    if total > MAX_TOTAL || total / capacity.max(2) > 2_048 {
         return Ok(());
     }
 
