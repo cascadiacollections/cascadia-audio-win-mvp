@@ -12,7 +12,7 @@ use std::os::raw::c_char;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -226,9 +226,11 @@ impl Session {
         }
     }
 
+    /// Reports progress. Ignored once the session is stopped or superseded,
+    /// so a session winding down cannot show `Playing` after `Stopping`.
     fn set_state(self, state: PlaybackState) {
         let _guard = lock_session();
-        if self.is_current() {
+        if self.is_active() {
             set_state(state);
         }
     }
@@ -588,7 +590,7 @@ pub unsafe extern "C" fn cascadia_audio_start(url: *const c_char) -> i32 {
     // Validate before claiming PLAYING, so a rejected call is never
     // observable as playing by a concurrent cascadia_audio_is_playing().
     if url.is_null() {
-        set_error("stream URL is null");
+        reject_start("stream URL is null");
         return 0;
     }
 
@@ -597,7 +599,7 @@ pub unsafe extern "C" fn cascadia_audio_start(url: *const c_char) -> i32 {
     let url = match url.to_str() {
         Ok(value) => value.to_owned(),
         Err(_) => {
-            set_error("stream URL is not valid UTF-8");
+            reject_start("stream URL is not valid UTF-8");
             return 0;
         }
     };
@@ -620,6 +622,15 @@ pub unsafe extern "C" fn cascadia_audio_start(url: *const c_char) -> i32 {
     });
 
     1
+}
+
+/// Records why a start call was rejected. A session that is playing owns
+/// the playback state and the last error, so they are left alone then.
+fn reject_start(message: &str) {
+    let _guard = lock_session();
+    if !PLAYING.load(Ordering::SeqCst) {
+        set_error(message);
+    }
 }
 
 /// Asks the current session to stop. Returns 1.
@@ -1288,6 +1299,8 @@ fn decode_and_play(
     // sample has been copied to the device.
     let drained = Arc::new(AtomicBool::new(false));
     let drained_in_callback = Arc::clone(&drained);
+    let fault = OutputFault::default();
+    let stream_fault = fault.clone();
     let stream = device.build_output_stream(
         config,
         move |output: &mut [f32], _| {
@@ -1302,7 +1315,7 @@ fn decode_and_play(
                 drained_in_callback.store(true, Ordering::SeqCst);
             }
         },
-        move |_err| {},
+        move |err| stream_fault.report(&err),
         None,
     )?;
     stream.play()?;
@@ -1315,18 +1328,24 @@ fn decode_and_play(
         &mut *decoder,
         pcm_tx,
         track_id,
-        output_channels,
+        &OutputTarget {
+            channels: output_channels,
+            sample_rate: output_sample_rate,
+            fault: &fault,
+        },
     )?;
 
     // The stream ended normally: let the queued audio play out before the
     // output stream is dropped, unless playback is stopped meanwhile.
     let started = Instant::now();
     while session.is_active()
+        && !fault.is_set()
         && !drained.load(Ordering::SeqCst)
         && started.elapsed() < MAX_DRAIN_WAIT
     {
         std::thread::sleep(Duration::from_millis(10));
     }
+    fault.check()?;
     if session.is_active() && drained.load(Ordering::SeqCst) && output_sample_rate > 0 {
         // The device still holds up to one callback's worth of samples.
         std::thread::sleep(Duration::from_secs_f64(
@@ -1555,6 +1574,8 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
     let (pcm_tx, mut pcm_rx) = pcm_queue(prebuffer_samples);
 
     let mut ffmpeg = spawn_ffmpeg_aac(session, source, output_sample_rate, output_channels)?;
+    let fault = OutputFault::default();
+    let producer_fault = fault.clone();
 
     let child_stdout = ffmpeg
         .child
@@ -1589,7 +1610,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
                 continue;
             }
 
-            if !pcm_tx.push(&samples, || session.is_active()) {
+            if !pcm_tx.push(&samples, || session.is_active() && !producer_fault.is_set()) {
                 break;
             }
         }
@@ -1644,14 +1665,17 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
             let volume = f32::from_bits(VOLUME_BITS.load(Ordering::Relaxed));
             pcm_rx.fill_output(output, volume, output_sample_rate, output_channels);
         },
-        move |_err| {},
+        {
+            let fault = fault.clone();
+            move |err| fault.report(&err)
+        },
         None,
     )?;
     stream.play()?;
     session.set_state(PlaybackState::Playing);
 
     let mut ffmpeg_exit = None;
-    while session.is_active() {
+    while session.is_active() && !fault.is_set() {
         if let Some(status) = ffmpeg.try_wait()? {
             ffmpeg_exit = Some(status);
             break;
@@ -1659,12 +1683,58 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
 
+    // The stdout thread's push gives up on a fault, so this join returns
+    // even though the dead stream no longer drains the ring.
     drop(ffmpeg);
     std::thread::sleep(Duration::from_millis(10));
+    fault.check()?;
     if let Some(status) = ffmpeg_exit {
         return Err(anyhow!("ffmpeg exited unexpectedly: {status}"));
     }
     Ok(())
+}
+
+/// Set by an output stream's error callback when the stream has stopped
+/// playing, typically because its device was unplugged or the default
+/// device changed. Without it the decoder would wait forever for a callback
+/// to drain a full ring, and the session would sit in `Playing` in silence.
+#[derive(Clone, Default)]
+struct OutputFault(Arc<OnceLock<String>>);
+
+impl OutputFault {
+    /// Records `error` if it means the stream no longer plays. Glitches
+    /// (xruns, refused realtime priority, an automatic reroute) are ignored.
+    fn report(&self, error: &cpal::Error) {
+        if output_error_stops_stream(error.kind()) {
+            let _ = self.0.set(error.to_string());
+        }
+    }
+
+    fn is_set(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    /// `Err` once a fault was reported, so the caller takes the reconnect
+    /// path and opens the (new) default device again.
+    fn check(&self) -> Result<()> {
+        match self.0.get() {
+            Some(message) => Err(anyhow!("audio output stopped: {message}")),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Whether an output stream error means the stream has stopped or will not
+/// follow the default device. WASAPI reports a default-device change as
+/// `StreamInvalidated` and keeps the old endpoint; ALSA ends the stream on
+/// `DeviceNotAvailable` and carries on after anything else.
+fn output_error_stops_stream(kind: cpal::ErrorKind) -> bool {
+    matches!(
+        kind,
+        cpal::ErrorKind::DeviceNotAvailable
+            | cpal::ErrorKind::StreamInvalidated
+            | cpal::ErrorKind::HostUnavailable
+    )
 }
 
 /// A read error from symphonia ends playback normally only if the stream
@@ -1678,15 +1748,24 @@ fn read_error(error: IoError) -> Result<()> {
     }
 }
 
+/// The device the decoder feeds: its layout, and the fault its stream
+/// reports.
+struct OutputTarget<'a> {
+    channels: usize,
+    sample_rate: u32,
+    fault: &'a OutputFault,
+}
+
 fn decode_loop(
     session: Session,
     format: &mut dyn FormatReader,
     decoder: &mut dyn AudioDecoder,
     mut pcm_tx: PcmProducer,
     track_id: u32,
-    output_channels: usize,
+    output: &OutputTarget<'_>,
 ) -> Result<()> {
-    while session.is_active() {
+    let mut resampler = Resampler::default();
+    while session.is_active() && !output.fault.is_set() {
         let packet = match format.next_packet() {
             Ok(Some(packet)) => packet,
             Ok(None) => break,
@@ -1710,15 +1789,21 @@ fn decode_loop(
         DECODED_PACKETS.fetch_add(1, Ordering::Relaxed);
 
         let input_channels = decoded.spec().channels().count();
+        let input_rate = decoded.spec().rate();
         let mut samples = Vec::<f32>::with_capacity(decoded.samples_interleaved());
         decoded.copy_to_vec_interleaved(&mut samples);
-        let remixed = remix_channels(&samples, input_channels, output_channels);
-        if !pcm_tx.push(&remixed, || session.is_active()) {
+        let remixed = remix_channels(&samples, input_channels, output.channels);
+        // The device runs at its own rate. Played unconverted, a 44.1 kHz
+        // stream on a 48 kHz device is 9% fast and sharp, and the callback
+        // outruns the network so the ring keeps running dry.
+        let resampled =
+            resampler.process(&remixed, output.channels, input_rate, output.sample_rate)?;
+        if !pcm_tx.push(&resampled, || session.is_active() && !output.fault.is_set()) {
             break;
         }
     }
 
-    Ok(())
+    output.fault.check()
 }
 
 fn select_output_config(device: &cpal::Device) -> Result<cpal::StreamConfig> {
@@ -1759,7 +1844,9 @@ fn remix_channels(input: &[f32], input_channels: usize, output_channels: usize) 
                 }
             }
             (2, 1) => {
-                remixed.push((frame[0] + frame[1]) * 0.5);
+                // In f64: an f32 sum of two large finite samples overflows
+                // to infinity, and halving first loses subnormal bits.
+                remixed.push(((f64::from(frame[0]) + f64::from(frame[1])) * 0.5) as f32);
             }
             _ => {
                 for channel in 0..output_channels {
@@ -1770,6 +1857,106 @@ fn remix_channels(input: &[f32], input_channels: usize, output_channels: usize) 
     }
 
     remixed
+}
+
+/// Lowest and highest stream sample rates the Symphonia path accepts.
+///
+/// The rate comes from the stream. Upsampling a 1 Hz stream to the device
+/// rate would turn one packet into gigabytes of PCM, so rates outside the
+/// range of real audio end the attempt instead.
+const MIN_STREAM_RATE: u32 = 4_000;
+const MAX_STREAM_RATE: u32 = 768_000;
+
+/// Converts interleaved PCM from the stream's sample rate to the device's by
+/// linear interpolation, carrying state across packets.
+///
+/// Positions are exact integers, so the output does not depend on how the
+/// input was split into packets and does not drift: `n` input frames always
+/// give `ceil((n - 1) * to / from)` output frames. Each output sample lies
+/// between the two input samples it is interpolated from, so finite input
+/// gives finite output.
+#[derive(Default)]
+struct Resampler {
+    from: u32,
+    to: u32,
+    channels: usize,
+    /// The last frame of the previous call, empty before the first.
+    last: Vec<f32>,
+    /// The next output frame's position in input frames, times `to`,
+    /// counted from `last`. Always below `from` between calls.
+    position: u64,
+}
+
+impl Resampler {
+    fn process(&mut self, input: &[f32], channels: usize, from: u32, to: u32) -> Result<Vec<f32>> {
+        if !(MIN_STREAM_RATE..=MAX_STREAM_RATE).contains(&from) {
+            return Err(anyhow!("unsupported stream sample rate: {from} Hz"));
+        }
+        if to == 0 {
+            return Err(anyhow!("output device reported a sample rate of 0 Hz"));
+        }
+        if (from, to, channels) != (self.from, self.to, self.channels) {
+            // A new format starts a new signal.
+            *self = Self {
+                from,
+                to,
+                channels,
+                ..Self::default()
+            };
+        }
+        if channels == 0 {
+            return Ok(Vec::new());
+        }
+        if from == to {
+            return Ok(input.to_vec());
+        }
+
+        let frames = input.len() / channels;
+        if frames == 0 {
+            return Ok(Vec::new());
+        }
+        let carried = usize::from(!self.last.is_empty());
+        // Frames addressable from `last`: index 0 is `last` when there is one.
+        let available = frames + carried;
+        let frame = |index: usize| -> &[f32] {
+            if index < carried {
+                &self.last
+            } else {
+                let start = (index - carried) * channels;
+                &input[start..start + channels]
+            }
+        };
+
+        let (from, to) = (u64::from(from), u64::from(to));
+        let estimate = (frames as u64).saturating_mul(to) / from + 1;
+        let mut output = Vec::with_capacity(
+            usize::try_from(estimate)
+                .unwrap_or(usize::MAX)
+                .saturating_mul(channels),
+        );
+        let mut position = self.position;
+        loop {
+            let index = position / to;
+            if index.saturating_add(1) >= available as u64 {
+                break;
+            }
+            let index = index as usize;
+            // f64 keeps the blend inside [a, b]: an f32 blend of two values
+            // near f32::MAX can round past it to infinity.
+            let weight = (position % to) as f64 / to as f64;
+            let (a, b) = (frame(index), frame(index + 1));
+            output.extend(
+                a.iter()
+                    .zip(b)
+                    .map(|(&a, &b)| (f64::from(a) * (1.0 - weight) + f64::from(b) * weight) as f32),
+            );
+            position += from;
+        }
+        let last = frame(available - 1).to_vec();
+        self.position = position - (available as u64 - 1) * to;
+        self.last = last;
+        Ok(output)
+    }
 }
 
 struct ChannelSource {
@@ -2079,43 +2266,168 @@ pub mod fuzzing {
         }
     }
 
+    /// The device a fuzzed decode plays to.
+    pub struct Device {
+        pub channels: usize,
+        pub sample_rate: u32,
+        /// After this many samples the device is unplugged: the callback
+        /// stops draining and the stream reports `DeviceNotAvailable`.
+        pub unplug_after: Option<u64>,
+    }
+
+    /// What a fuzzed decode did.
+    pub struct Decoded {
+        /// Samples that reached the callback.
+        pub samples: u64,
+        /// Whether every sample the callback took was finite.
+        pub finite: bool,
+        /// `decode_loop`'s result, if the stream probed.
+        pub result: Option<std::result::Result<(), String>>,
+    }
+
     /// Probes and decodes `chunks` with the Symphonia path, draining the PCM
-    /// ring on another thread. Returns the samples that reached the ring.
+    /// ring on another thread.
     pub fn decode_stream(
         chunks: &[Vec<u8>],
         icy_interval: Option<usize>,
         content_type: Option<&str>,
-    ) -> u64 {
+        device: &Device,
+    ) -> Decoded {
         let session = session();
         let (rx, prebuffer) = channel_of(chunks, 0);
         drop(prebuffer);
         let Ok(mut track) = open_symphonia_decoder(session, rx, content_type, icy_interval) else {
-            return 0;
+            return Decoded {
+                samples: 0,
+                finite: true,
+                result: None,
+            };
         };
         let (pcm_tx, mut pcm_rx) = pcm_queue_with_capacity(MAX_PCM_PUSH * 2);
+        let fault = OutputFault::default();
+        let stream_fault = fault.clone();
+        let unplug_after = device.unplug_after;
         let drain = std::thread::spawn(move || {
             let mut output = vec![0.0f32; 4096];
             let mut total = 0u64;
+            let mut finite = true;
             loop {
+                if unplug_after.is_some_and(|limit| total >= limit) {
+                    stream_fault.report(&cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+                    // Keep the consumer alive, as a dead stream does.
+                    return (total, finite, Some(pcm_rx));
+                }
                 let fill = pcm_rx.copy_into(&mut output, 1.0);
+                let taken = usize::try_from(fill.samples).unwrap_or(usize::MAX);
+                finite &= output[..taken].iter().all(|s| s.is_finite());
                 total += fill.samples;
                 if fill.drained {
-                    return total;
+                    return (total, finite, None);
                 }
                 if fill.samples == 0 {
                     std::thread::yield_now();
                 }
             }
         });
-        let _ = decode_loop(
+        let result = decode_loop(
             session,
             &mut *track.format,
             &mut *track.decoder,
             pcm_tx,
             track.track_id,
-            2,
+            &OutputTarget {
+                channels: device.channels,
+                sample_rate: device.sample_rate,
+                fault: &fault,
+            },
         );
-        drain.join().unwrap_or(0)
+        let (samples, finite, _consumer) = drain.join().unwrap_or((0, true, None));
+        Decoded {
+            samples,
+            finite,
+            result: Some(result.map_err(|error| error.to_string())),
+        }
+    }
+
+    /// Stream sample rates the Symphonia path accepts.
+    pub const STREAM_RATES: std::ops::RangeInclusive<u32> = MIN_STREAM_RATE..=MAX_STREAM_RATE;
+
+    /// [`super::Resampler`], for the property targets.
+    #[derive(Default)]
+    pub struct Resampler(super::Resampler);
+
+    impl Resampler {
+        /// `None` when a rate is out of range.
+        pub fn process(
+            &mut self,
+            input: &[f32],
+            channels: usize,
+            from: u32,
+            to: u32,
+        ) -> Option<Vec<f32>> {
+            self.0.process(input, channels, from, to).ok()
+        }
+    }
+
+    /// Whether an output stream error of this kind stops playback.
+    pub fn output_error_stops_stream(kind: cpal::ErrorKind) -> bool {
+        super::output_error_stops_stream(kind)
+    }
+
+    /// A playback session without a playback thread, for the state machine
+    /// target. That target runs in its own process, so nothing else shares
+    /// the global state.
+    #[derive(Clone, Copy)]
+    pub struct FuzzSession(Session);
+
+    /// [`Session::begin`].
+    pub fn begin_session() -> Option<FuzzSession> {
+        Session::begin().map(FuzzSession)
+    }
+
+    impl FuzzSession {
+        /// Reports progress: `Starting`, `Buffering`, `Playing` or
+        /// `Reconnecting` by `state % 4`.
+        pub fn report(self, state: u8) {
+            self.0.set_state(match state % 4 {
+                0 => PlaybackState::Starting,
+                1 => PlaybackState::Buffering,
+                2 => PlaybackState::Playing,
+                _ => PlaybackState::Reconnecting,
+            });
+        }
+
+        /// Ends the session, as its playback thread does.
+        pub fn finish(self, failed: bool) {
+            self.0.finish(if failed {
+                Err(anyhow!("session failed"))
+            } else {
+                Ok(())
+            });
+        }
+
+        pub fn is_current(self) -> bool {
+            self.0.is_current()
+        }
+    }
+
+    /// A `cascadia_audio_start` call that is rejected before a session
+    /// starts: a null pointer, or a URL that is not UTF-8.
+    pub fn start_rejected(null: bool) -> i32 {
+        if null {
+            // SAFETY: a null URL is allowed and rejected.
+            unsafe { cascadia_audio_start(std::ptr::null()) }
+        } else {
+            // SAFETY: a NUL-terminated string that outlives the call.
+            unsafe { cascadia_audio_start(c"\xff".as_ptr()) }
+        }
+    }
+
+    pub fn last_error() -> String {
+        LAST_ERROR
+            .lock()
+            .map(|error| error.clone())
+            .unwrap_or_default()
     }
 
     pub fn parse_icy_metaint(value: Option<&str>) -> Option<usize> {
@@ -3118,7 +3430,11 @@ mod tests {
                 &mut *track.decoder,
                 pcm_tx,
                 track.track_id,
-                2,
+                &OutputTarget {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    fault: &OutputFault::default(),
+                },
             )
         });
         let _ = RUNTIME.block_on(producer);
@@ -3521,5 +3837,357 @@ mod tests {
         assert!(message.is_empty(), "{message}");
         assert!(!message.contains("supersecret"));
         assert!(!message.contains("s3cret"));
+    }
+
+    /// A small deterministic generator, so the property tests need no crate.
+    struct XorShift(u64);
+
+    impl XorShift {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, bound: u64) -> u64 {
+            self.next() % bound
+        }
+
+        /// Finite floats of every magnitude, including the extremes.
+        fn sample(&mut self) -> f32 {
+            match self.below(8) {
+                0 => f32::MAX,
+                1 => -f32::MAX,
+                2 => f32::MIN_POSITIVE,
+                3 => 0.0,
+                _ => loop {
+                    let value = f32::from_bits(self.next() as u32);
+                    if value.is_finite() {
+                        break value;
+                    }
+                },
+            }
+        }
+    }
+
+    /// `ceil((frames - 1) * to / from)`: what `n` frames resample to.
+    fn resampled_frames(frames: u64, from: u32, to: u32) -> u64 {
+        if frames == 0 {
+            return 0;
+        }
+        ((frames - 1) * u64::from(to)).div_ceil(u64::from(from))
+    }
+
+    const RATES: [u32; 8] = [
+        8_000, 11_025, 22_050, 32_000, 44_100, 48_000, 96_000, 192_000,
+    ];
+
+    #[test]
+    fn remixing_two_large_samples_to_mono_stays_finite() {
+        assert_eq!(remix_channels(&[f32::MAX, f32::MAX], 2, 1), [f32::MAX]);
+        assert_eq!(remix_channels(&[-f32::MAX, -f32::MAX], 2, 1), [-f32::MAX]);
+    }
+
+    #[test]
+    fn remixing_finite_input_gives_finite_output_of_the_right_length() {
+        let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+        for _ in 0..2_000 {
+            let input_channels = 1 + rng.below(8) as usize;
+            let output_channels = 1 + rng.below(8) as usize;
+            let frames = rng.below(64) as usize;
+            let input: Vec<f32> = (0..frames * input_channels).map(|_| rng.sample()).collect();
+            let output = remix_channels(&input, input_channels, output_channels);
+            assert_eq!(output.len(), frames * output_channels);
+            assert!(
+                output.iter().all(|s| s.is_finite()),
+                "{input:?} -> {output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn resampling_does_not_depend_on_packet_boundaries() {
+        let mut rng = XorShift(0x2545_f491_4f6c_dd1d);
+        for _ in 0..300 {
+            let from = RATES[rng.below(8) as usize];
+            let to = RATES[rng.below(8) as usize];
+            let channels = 1 + rng.below(3) as usize;
+            let frames = rng.below(3_000) as usize;
+            let input: Vec<f32> = (0..frames * channels).map(|_| rng.sample()).collect();
+
+            let whole = Resampler::default()
+                .process(&input, channels, from, to)
+                .expect("rates in range");
+            let mut split = Vec::new();
+            let mut resampler = Resampler::default();
+            let mut rest = &input[..];
+            while !rest.is_empty() {
+                let take = (rng.below(700) as usize * channels).min(rest.len());
+                let (piece, after) = rest.split_at(take);
+                split.extend(resampler.process(piece, channels, from, to).expect("rates"));
+                rest = after;
+            }
+
+            let bits = |samples: &[f32]| samples.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+            assert_eq!(
+                bits(&whole),
+                bits(&split),
+                "{from} -> {to}, {frames} frames"
+            );
+            if from != to {
+                assert_eq!(
+                    whole.len() as u64,
+                    resampled_frames(frames as u64, from, to) * channels as u64,
+                    "{from} -> {to}, {frames} frames"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resampled_samples_stay_between_their_neighbours_and_finite() {
+        let mut rng = XorShift(0xdead_beef_cafe_f00d);
+        for _ in 0..300 {
+            let from = RATES[rng.below(8) as usize];
+            let to = RATES[rng.below(8) as usize];
+            let frames = 2 + rng.below(500) as usize;
+            let input: Vec<f32> = (0..frames).map(|_| rng.sample()).collect();
+            let output = Resampler::default()
+                .process(&input, 1, from, to)
+                .expect("rates in range");
+            for (k, &sample) in output.iter().enumerate() {
+                let position = k as u64 * u64::from(from);
+                let index = (position / u64::from(to)) as usize;
+                // At equal rates the input passes through unchanged.
+                let (a, b) = (input[index], *input.get(index + 1).unwrap_or(&input[index]));
+                assert!(sample.is_finite(), "{a} and {b} gave {sample}");
+                assert!(
+                    sample >= a.min(b) && sample <= a.max(b),
+                    "{a} and {b} gave {sample}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resampling_keeps_a_constant_signal_and_a_tone_round_trips() {
+        let constant = vec![0.25f32; 4_410 * 2];
+        let output = Resampler::default()
+            .process(&constant, 2, 44_100, 48_000)
+            .expect("rates in range");
+        assert!(output.iter().all(|&s| s == 0.25));
+
+        // 440 Hz is far below both Nyquist limits, so 44.1 -> 48 -> 44.1 kHz
+        // comes back close to the original.
+        let tone: Vec<f32> = (0..44_100)
+            .map(|n| (2.0 * std::f64::consts::PI * 440.0 * f64::from(n) / 44_100.0).sin() as f32)
+            .collect();
+        let up = Resampler::default()
+            .process(&tone, 1, 44_100, 48_000)
+            .expect("rates in range");
+        let back = Resampler::default()
+            .process(&up, 1, 48_000, 44_100)
+            .expect("rates in range");
+        assert_eq!(back.len(), 44_099);
+        let worst = tone
+            .iter()
+            .zip(&back)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(worst < 2e-3, "round trip error {worst}");
+    }
+
+    #[test]
+    fn resampling_does_not_drift_over_ten_minutes_of_packets() {
+        // Ten minutes of 44.1 kHz in MP3-sized packets. Every packet ends on
+        // a fractional output position, so an accumulating rounding error
+        // would show up as a frame count off by more than nothing.
+        let packet = vec![0.0f32; 1_152];
+        let packets = 44_100 * 600 / 1_152;
+        let mut resampler = Resampler::default();
+        let mut produced = 0u64;
+        for _ in 0..packets {
+            produced += resampler
+                .process(&packet, 1, 44_100, 48_000)
+                .expect("rates in range")
+                .len() as u64;
+        }
+        let frames = packets as u64 * 1_152;
+        assert_eq!(produced, resampled_frames(frames, 44_100, 48_000));
+        let seconds_out = produced as f64 / 48_000.0;
+        let seconds_in = frames as f64 / 44_100.0;
+        assert!((seconds_out - seconds_in).abs() < 1.0 / 44_100.0);
+    }
+
+    #[test]
+    fn resampling_rejects_rates_outside_real_audio() {
+        let input = [0.0f32; 4];
+        assert!(Resampler::default().process(&input, 1, 1, 48_000).is_err());
+        assert!(Resampler::default()
+            .process(&input, 1, u32::MAX, 48_000)
+            .is_err());
+        assert!(Resampler::default().process(&input, 1, 44_100, 0).is_err());
+        assert!(Resampler::default()
+            .process(&input, 1, MIN_STREAM_RATE, MAX_STREAM_RATE)
+            .is_ok());
+    }
+
+    #[test]
+    fn a_second_of_stream_audio_fills_a_second_at_the_device_rate() {
+        // The fixture is one second of 22.05 kHz mono, which Symphonia
+        // decodes to 23 616 frames (1.07 s: the encoder delay and padding
+        // are not trimmed). Unconverted, a 48 kHz device played that in
+        // 0.49 s; converted it is 51 408 frames.
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let (tx, rx) = mpsc::sync_channel(2);
+        tx.send(Ok(Bytes::from_static(SINE_MP3)))
+            .expect("queue fixture");
+        drop(tx);
+        let mut track =
+            open_symphonia_decoder(session, rx, Some("audio/mpeg"), None).expect("probe fixture");
+        let (pcm_tx, mut pcm_rx) = pcm_queue_with_capacity(1 << 20);
+        let result = decode_loop(
+            session,
+            &mut *track.format,
+            &mut *track.decoder,
+            pcm_tx,
+            track.track_id,
+            &OutputTarget {
+                channels: 2,
+                sample_rate: 48_000,
+                fault: &OutputFault::default(),
+            },
+        );
+        end_test_session();
+        result.expect("fixture decodes");
+
+        let mut output = vec![0.0f32; 1 << 20];
+        let frames = pcm_rx.copy_into(&mut output, 1.0).samples / 2;
+        assert!(
+            (51_000..=51_500).contains(&frames),
+            "one second of audio became {frames} frames at 48 kHz"
+        );
+    }
+
+    #[test]
+    fn output_errors_that_stop_the_stream_are_faults() {
+        for kind in [
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::StreamInvalidated,
+            cpal::ErrorKind::HostUnavailable,
+        ] {
+            let fault = OutputFault::default();
+            fault.report(&cpal::Error::new(kind));
+            assert!(fault.is_set(), "{kind:?}");
+            assert!(fault.check().is_err());
+        }
+        for kind in [
+            cpal::ErrorKind::Xrun,
+            cpal::ErrorKind::RealtimeDenied,
+            cpal::ErrorKind::DeviceChanged,
+            cpal::ErrorKind::BackendError,
+        ] {
+            let fault = OutputFault::default();
+            fault.report(&cpal::Error::new(kind));
+            assert!(!fault.is_set(), "{kind:?}");
+            assert!(fault.check().is_ok());
+        }
+    }
+
+    #[test]
+    fn an_unplugged_device_ends_the_decode_loop() {
+        // A dead output stream stops calling back, so the ring fills and the
+        // decoder waits. Before the fault, it waited forever in `Playing`.
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let (tx, rx) = mpsc::sync_channel(2);
+        tx.send(Ok(Bytes::from_static(SINE_MP3)))
+            .expect("queue fixture");
+        drop(tx);
+        let mut track =
+            open_symphonia_decoder(session, rx, Some("audio/mpeg"), None).expect("probe fixture");
+        let (pcm_tx, pcm_rx) = pcm_queue_with_capacity(4_096);
+        let fault = OutputFault::default();
+        let stream_fault = fault.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let decoder = std::thread::spawn(move || {
+            let result = decode_loop(
+                session,
+                &mut *track.format,
+                &mut *track.decoder,
+                pcm_tx,
+                track.track_id,
+                &OutputTarget {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    fault: &fault,
+                },
+            );
+            let _ = done_tx.send(result.map_err(|error| error.to_string()));
+        });
+
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            done_rx.try_recv().is_err(),
+            "decoder should be waiting on the full ring"
+        );
+        stream_fault.report(&cpal::Error::new(cpal::ErrorKind::DeviceNotAvailable));
+        let result = done_rx.recv_timeout(Duration::from_secs(5));
+        end_test_session();
+        drop(pcm_rx);
+        let error = result
+            .expect("decoder gave up after the fault")
+            .expect_err("a lost device is a failure, so the session reconnects");
+        assert!(error.contains("audio output stopped"), "{error}");
+        decoder.join().expect("decoder thread");
+    }
+
+    #[test]
+    fn a_rejected_start_leaves_a_playing_session_alone() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        session.set_state(PlaybackState::Playing);
+
+        // SAFETY: a null URL is allowed and rejected.
+        assert_eq!(unsafe { cascadia_audio_start(std::ptr::null()) }, 0);
+        // SAFETY: a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { cascadia_audio_start(c"\xff".as_ptr()) }, 0);
+        let after = state();
+        let error = LAST_ERROR.lock().expect("error lock").clone();
+        end_test_session();
+
+        assert_eq!(after, PlaybackState::Playing);
+        assert!(error.is_empty(), "{error}");
+
+        // With nothing playing, the rejection is still reported.
+        // SAFETY: a null URL is allowed and rejected.
+        assert_eq!(unsafe { cascadia_audio_start(std::ptr::null()) }, 0);
+        assert_eq!(state(), PlaybackState::Error);
+        assert_eq!(
+            *LAST_ERROR.lock().expect("error lock"),
+            "stream URL is null"
+        );
+        end_test_session();
+    }
+
+    #[test]
+    fn a_stopped_session_cannot_report_progress() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        assert_eq!(cascadia_audio_stop(), 1);
+        for progress in [
+            PlaybackState::Starting,
+            PlaybackState::Buffering,
+            PlaybackState::Playing,
+            PlaybackState::Reconnecting,
+        ] {
+            session.set_state(progress);
+            assert_eq!(state(), PlaybackState::Stopping, "{progress:?}");
+        }
+        session.finish(Ok(()));
+        assert_eq!(state(), PlaybackState::Stopped);
+        end_test_session();
     }
 }
