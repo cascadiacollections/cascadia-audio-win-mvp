@@ -79,3 +79,10 @@ path = "fuzz_targets/session_state.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "loopback_request"
+path = "fuzz_targets/loopback_request.rs"
+test = false
+doc = false
+bench = false

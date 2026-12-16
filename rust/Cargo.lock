@@ -96,6 +96,7 @@ dependencies = [
  "cpal",
  "divan",
  "futures",
+ "getrandom 0.4.3",
  "reqwest",
  "rtrb",
  "symphonia",

@@ -4,7 +4,7 @@
 //! the session thread are caught so they cannot unwind across that boundary.
 
 use std::collections::VecDeque;
-use std::ffi::CStr;
+use std::ffi::{CStr, OsStr};
 use std::io::{
     BufReader, Error as IoError, ErrorKind, Read, Result as IoResult, Seek, SeekFrom, Write,
 };
@@ -33,6 +33,9 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::default::{get_codecs, get_probe};
 use tokio::sync::Notify;
+
+mod loopback;
+use loopback::LoopbackServer;
 
 static PLAYING: AtomicBool = AtomicBool::new(false);
 static VOLUME_BITS: AtomicU32 = AtomicU32::new(f32::to_bits(1.0));
@@ -1103,37 +1106,70 @@ where
     (rx, producer)
 }
 
-async fn stream_and_play_once(session: Session, url: &str) -> Result<()> {
-    // The path already names the codec, so ffmpeg is the only client.
-    if is_likely_aac(None, url, None) {
-        session.set_state(PlaybackState::Buffering);
-        return decode_aac_ffmpeg(session, AacSource::Url(url));
-    }
+/// How one attempt plays a stream.
+enum StreamRoute<S> {
+    /// MP3, Ogg and other formats Symphonia decodes in-process.
+    Symphonia(HttpStream<S>),
+    /// AAC through ffmpeg. `producer` forwards the open body to a pipe.
+    Ffmpeg {
+        source: AacSource,
+        producer: Option<tokio::task::JoinHandle<()>>,
+    },
+}
 
-    let stream = open_http_stream(session, url).await?;
+/// Opens `url` and picks how to play it.
+///
+/// ffmpeg never gets `url` itself: its command line is visible to other
+/// processes, and stream URLs can carry tokens. Elementary AAC is piped to
+/// its stdin from the response this opens. MP4 may need seeking, which a
+/// pipe cannot do, so ffmpeg reads it from a [`LoopbackServer`] that
+/// fetches `url` in-process.
+async fn open_route(
+    session: Session,
+    url: &str,
+) -> Result<StreamRoute<impl Stream<Item = reqwest::Result<Bytes>> + Send + Unpin + 'static>> {
+    // The path already names an MP4 container, so skip the probe.
+    let stream = if is_mp4_url(url) {
+        None
+    } else {
+        Some(open_http_stream(session, url).await?)
+    };
+    let Some(stream) = stream else {
+        return mp4_route(session, url);
+    };
     let sniff = stream.first_chunk.as_deref();
     match classify_probed_audio(stream.content_type.as_deref(), url, sniff) {
+        ProbedAudio::Symphonia => Ok(StreamRoute::Symphonia(stream)),
         ProbedAudio::ElementaryAac => {
-            session.set_state(PlaybackState::Buffering);
             let icy_interval = stream.icy_interval;
             let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
-            let playback_result =
-                decode_aac_ffmpeg(session, AacSource::Stream { rx, icy_interval });
-            producer.abort();
-            let _ = producer.await;
-            playback_result
+            Ok(StreamRoute::Ffmpeg {
+                source: AacSource::Pipe { rx, icy_interval },
+                producer: Some(producer),
+            })
         }
         ProbedAudio::SeekableMp4 => {
-            session.set_state(PlaybackState::Buffering);
             // Sniffing already consumed this response. An MP4 index may sit
             // past those bytes, and ffmpeg cannot seek on a pipe (a slow
             // pipe of an m4a demuxes as "partial file" and emits no audio).
-            // Drop the probe before the second open so the two connections
-            // do not overlap.
+            // Drop the probe before the loopback server opens the URL again
+            // so the two connections do not overlap.
             drop(stream);
-            decode_aac_ffmpeg(session, AacSource::Url(url))
+            mp4_route(session, url)
         }
-        ProbedAudio::Symphonia => {
+    }
+}
+
+fn mp4_route<S>(session: Session, url: &str) -> Result<StreamRoute<S>> {
+    Ok(StreamRoute::Ffmpeg {
+        source: AacSource::Loopback(LoopbackServer::start(session, url)?),
+        producer: None,
+    })
+}
+
+async fn stream_and_play_once(session: Session, url: &str) -> Result<()> {
+    match open_route(session, url).await? {
+        StreamRoute::Symphonia(stream) => {
             let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
             session.set_state(PlaybackState::Buffering);
             let playback_result =
@@ -1141,7 +1177,33 @@ async fn stream_and_play_once(session: Session, url: &str) -> Result<()> {
             let _ = producer.await;
             playback_result
         }
+        StreamRoute::Ffmpeg { source, producer } => {
+            session.set_state(PlaybackState::Buffering);
+            let playback_result = decode_aac_ffmpeg(session, source);
+            if let Some(producer) = producer {
+                producer.abort();
+                let _ = producer.await;
+            }
+            playback_result
+        }
     }
+}
+
+/// The URL path ends in an MP4 audio extension. The query is ignored.
+fn is_mp4_url(url: &str) -> bool {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    path.ends_with(".m4a") || path.ends_with(".mp4")
+}
+
+/// The first bytes are an ISO BMFF box that starts an MP4 file or fragment.
+fn sniffs_as_mp4(sniff: Option<&[u8]>) -> bool {
+    sniff
+        .and_then(|bytes| bytes.get(4..8))
+        .is_some_and(|kind| matches!(kind, b"ftyp" | b"styp" | b"moov" | b"moof"))
 }
 
 fn is_likely_aac(content_type: Option<&str>, url: &str, sniff: Option<&[u8]>) -> bool {
@@ -1185,7 +1247,8 @@ enum ProbedAudio {
     Symphonia,
     /// ADTS/ADIF, or an AAC content type. The open body is piped to ffmpeg.
     ElementaryAac,
-    /// `audio/mp4`. ffmpeg opens the URL itself because the container may need a seek.
+    /// MP4, by content type, URL extension or first box. ffmpeg reads it
+    /// from a [`LoopbackServer`] because the container may need a seek.
     SeekableMp4,
 }
 
@@ -1200,6 +1263,11 @@ fn classify_probed_audio(
     url: &str,
     sniff: Option<&[u8]>,
 ) -> ProbedAudio {
+    // Checked first so the classifier agrees with `open_route`, which sends
+    // an MP4 URL to ffmpeg without probing it.
+    if is_mp4_url(url) || sniffs_as_mp4(sniff) {
+        return ProbedAudio::SeekableMp4;
+    }
     if !is_likely_aac(content_type, url, sniff) {
         return ProbedAudio::Symphonia;
     }
@@ -1209,15 +1277,16 @@ fn classify_probed_audio(
     ProbedAudio::ElementaryAac
 }
 
-/// Where ffmpeg reads AAC from.
-enum AacSource<'a> {
-    /// One HTTP open, done by ffmpeg. Used for extension URLs and for MP4.
-    Url(&'a str),
-    /// The connection already opened to sniff the codec.
-    Stream {
+/// Where ffmpeg reads AAC from. Neither puts the stream URL on its command
+/// line.
+enum AacSource {
+    /// The connection already opened to sniff the codec, piped to stdin.
+    Pipe {
         rx: Receiver<IoResult<Bytes>>,
         icy_interval: Option<usize>,
     },
+    /// MP4, served on loopback so ffmpeg can seek it.
+    Loopback(LoopbackServer),
 }
 
 /// A probed stream and a decoder for its default audio track.
@@ -1400,11 +1469,26 @@ struct FfmpegGuard {
     child: Child,
     threads: Vec<JoinHandle<Result<()>>>,
     cancel_feed: Option<Arc<AtomicBool>>,
+    /// Dropped after the child is reaped, which closes the loopback port.
+    loopback: Option<LoopbackServer>,
 }
 
 impl FfmpegGuard {
     fn try_wait(&mut self) -> IoResult<Option<std::process::ExitStatus>> {
         self.child.try_wait()
+    }
+
+    /// "ffmpeg exited unexpectedly", with the loopback server's last failure
+    /// to fetch the stream, which says more than ffmpeg's exit status.
+    fn exit_error(&self, status: std::process::ExitStatus) -> anyhow::Error {
+        match self
+            .loopback
+            .as_ref()
+            .and_then(LoopbackServer::upstream_error)
+        {
+            Some(upstream) => anyhow!("ffmpeg exited unexpectedly: {status}; {upstream}"),
+            None => anyhow!("ffmpeg exited unexpectedly: {status}"),
+        }
     }
 }
 
@@ -1478,39 +1562,55 @@ where
     vec![pump, writer]
 }
 
-fn spawn_ffmpeg_aac(
-    session: Session,
-    source: AacSource<'_>,
+/// The ffmpeg program the engine runs. Found on `PATH`.
+const FFMPEG: &str = "ffmpeg";
+
+/// The ffmpeg command for `source`. Its arguments are visible to other
+/// processes, so they hold no stream URL, header or identifier: the input is
+/// `pipe:0` or the loopback server's random URL.
+fn ffmpeg_command(
+    program: &OsStr,
+    source: &AacSource,
     sample_rate: u32,
     channels: usize,
-) -> Result<FfmpegGuard> {
-    let mut command = Command::new("ffmpeg");
+) -> Command {
+    let mut command = Command::new(program);
     command.arg("-hide_banner").arg("-loglevel").arg("error");
-    // `-reconnect` is an HTTP option. On a pipe it fails the process with
-    // "Option reconnect not found".
-    if matches!(source, AacSource::Url(_)) {
-        command
-            .arg("-reconnect")
-            .arg("1")
-            .arg("-reconnect_streamed")
-            .arg("1")
-            .arg("-reconnect_delay_max")
-            .arg("5");
+    match source {
+        AacSource::Pipe { .. } => {
+            command.arg("-protocol_whitelist").arg("pipe");
+        }
+        AacSource::Loopback(_) => {
+            // `-reconnect` is an HTTP option. On a pipe it fails the process
+            // with "Option reconnect not found".
+            command
+                .arg("-protocol_whitelist")
+                .arg("http,tcp")
+                .arg("-reconnect")
+                .arg("1")
+                .arg("-reconnect_streamed")
+                .arg("1")
+                .arg("-reconnect_delay_max")
+                .arg("5");
+            // A proxy from the environment would get the loopback request
+            // and could not reach 127.0.0.1 on this machine.
+            command.env_remove("http_proxy").env_remove("HTTP_PROXY");
+        }
     }
+    // No `-thread_queue_size`: ffmpeg 9 moved it to the muxer, so before
+    // `-i` it fails the process ("cannot be applied to input url").
     command
-        .arg("-thread_queue_size")
-        .arg("32")
         .arg("-fflags")
         .arg("nobuffer")
         .arg("-flags")
         .arg("low_delay")
         .arg("-i");
-    match &source {
-        AacSource::Url(url) => {
-            command.arg(url);
-        }
-        AacSource::Stream { .. } => {
+    match source {
+        AacSource::Pipe { .. } => {
             command.arg("pipe:0");
+        }
+        AacSource::Loopback(server) => {
+            command.arg(server.local_url());
         }
     }
     command
@@ -1522,44 +1622,59 @@ fn spawn_ffmpeg_aac(
         .arg("-ac")
         .arg(channels.to_string())
         .arg("pipe:1")
-        .stdin(if matches!(source, AacSource::Url(_)) {
-            Stdio::null()
-        } else {
-            Stdio::piped()
+        .stdin(match source {
+            AacSource::Pipe { .. } => Stdio::piped(),
+            AacSource::Loopback(_) => Stdio::null(),
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    command
+}
 
+fn spawn_ffmpeg_aac(
+    session: Session,
+    program: &OsStr,
+    source: AacSource,
+    sample_rate: u32,
+    channels: usize,
+) -> Result<FfmpegGuard> {
+    let mut command = ffmpeg_command(program, &source, sample_rate, channels);
     let mut child = command
         .spawn()
         .context("failed to start ffmpeg; install ffmpeg to decode AAC/HE-AAC streams")?;
 
     let mut threads = Vec::new();
     let mut cancel_feed = None;
-    if let AacSource::Stream { rx, icy_interval } = source {
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| anyhow!("ffmpeg stdin unavailable"))?;
-        let cancel = Arc::new(AtomicBool::new(false));
-        threads.extend(spawn_aac_feeder(
-            session,
-            Arc::clone(&cancel),
-            rx,
-            icy_interval,
-            stdin,
-        ));
-        cancel_feed = Some(cancel);
+    let mut loopback = None;
+    match source {
+        AacSource::Pipe { rx, icy_interval } => {
+            let Some(stdin) = child.stdin.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(anyhow!("ffmpeg stdin unavailable"));
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            threads.extend(spawn_aac_feeder(
+                session,
+                Arc::clone(&cancel),
+                rx,
+                icy_interval,
+                stdin,
+            ));
+            cancel_feed = Some(cancel);
+        }
+        AacSource::Loopback(server) => loopback = Some(server),
     }
 
     Ok(FfmpegGuard {
         child,
         threads,
         cancel_feed,
+        loopback,
     })
 }
 
-fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
+fn decode_aac_ffmpeg(session: Session, source: AacSource) -> Result<()> {
     session.set_state(PlaybackState::Buffering);
     let host = cpal::default_host();
     let device = host
@@ -1573,7 +1688,13 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
     let prebuffer_frames = 96usize;
     let (pcm_tx, mut pcm_rx) = pcm_queue(prebuffer_samples);
 
-    let mut ffmpeg = spawn_ffmpeg_aac(session, source, output_sample_rate, output_channels)?;
+    let mut ffmpeg = spawn_ffmpeg_aac(
+        session,
+        OsStr::new(FFMPEG),
+        source,
+        output_sample_rate,
+        output_channels,
+    )?;
     let fault = OutputFault::default();
     let producer_fault = fault.clone();
 
@@ -1642,7 +1763,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
         };
         if let Some(status) = status {
             drop(pcm_rx);
-            return Err(anyhow!("ffmpeg exited unexpectedly: {status}"));
+            return Err(ffmpeg.exit_error(status));
         }
 
         let buffered_samples = BUFFERED_SAMPLES.load(Ordering::Relaxed);
@@ -1677,7 +1798,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
     let mut ffmpeg_exit = None;
     while session.is_active() && !fault.is_set() {
         if let Some(status) = ffmpeg.try_wait()? {
-            ffmpeg_exit = Some(status);
+            ffmpeg_exit = Some(ffmpeg.exit_error(status));
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -1688,8 +1809,8 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource<'_>) -> Result<()> {
     drop(ffmpeg);
     std::thread::sleep(Duration::from_millis(10));
     fault.check()?;
-    if let Some(status) = ffmpeg_exit {
-        return Err(anyhow!("ffmpeg exited unexpectedly: {status}"));
+    if let Some(error) = ffmpeg_exit {
+        return Err(error);
     }
     Ok(())
 }
@@ -2445,6 +2566,58 @@ pub mod fuzzing {
 
     pub fn redact_stream_url(url: &str) -> String {
         super::redact_stream_url(url)
+    }
+
+    /// A loopback request's byte range as `(start, end)`, or the status the
+    /// server refuses it with (400, 404 or 405).
+    pub type LoopbackRequest = Result<Option<(u64, Option<u64>)>, u16>;
+
+    /// Parses a loopback request head addressed to `/{secret}`.
+    pub fn loopback_request(head: &[u8], secret: &str) -> LoopbackRequest {
+        loopback::parse_request_head(head, secret)
+            .map(|range| range.map(|range| (range.start, range.end)))
+            .map_err(|refusal| match refusal {
+                loopback::Refusal::BadRequest => 400,
+                loopback::Refusal::NotFound => 404,
+                loopback::Refusal::MethodNotAllowed => 405,
+            })
+    }
+
+    /// Parses a `Range` header value the loopback server would forward.
+    pub fn loopback_range(value: &[u8]) -> Option<(u64, Option<u64>)> {
+        loopback::parse_range(value).map(|range| (range.start, range.end))
+    }
+
+    pub const LOOPBACK_MAX_REQUEST_HEAD: usize = loopback::MAX_REQUEST_HEAD;
+
+    /// Serves `chunks` as successive reads, without ever returning an
+    /// empty read, which would mean the client closed.
+    struct ChunkedReader<'a> {
+        chunks: std::slice::Iter<'a, Vec<u8>>,
+    }
+
+    impl tokio::io::AsyncRead for ChunkedReader<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<IoResult<()>> {
+            // Each read returns at most one chunk, as one TCP segment would.
+            if let Some(chunk) = self.chunks.next() {
+                let take = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..take]);
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Reads a request head the way the loopback server does, from a client
+    /// that sends `chunks` (each non-empty, at most 1 KiB) and then closes.
+    pub fn loopback_read_head(chunks: &[Vec<u8>]) -> Option<Vec<u8>> {
+        let mut reader = ChunkedReader {
+            chunks: chunks.iter(),
+        };
+        futures::executor::block_on(loopback::read_request_head(&mut reader))
     }
 
     pub fn redact_urls_in_text(text: &str) -> String {
@@ -3510,6 +3683,7 @@ mod tests {
             child,
             threads: vec![reader],
             cancel_feed: None,
+            loopback: None,
         });
         let elapsed = started.elapsed();
         assert!(
@@ -4188,6 +4362,665 @@ mod tests {
         }
         session.finish(Ok(()));
         assert_eq!(state(), PlaybackState::Stopped);
+        end_test_session();
+    }
+
+    const SINE_AAC: &[u8] = include_bytes!("../tests/fixtures/sine-1s.aac");
+    const SINE_M4A_MOOV_AT_END: &[u8] = include_bytes!("../tests/fixtures/sine-1s-moov-at-end.m4a");
+    const SINE_M4A_FASTSTART: &[u8] = include_bytes!("../tests/fixtures/sine-1s-faststart.m4a");
+    /// Marks every secret part of the test stream URLs.
+    const TOKEN: &str = "SECRETTOKEN";
+    const PASSWORD: &str = "s3cretPW";
+
+    /// A request a [`serve_ranges`] server received: its request line, and
+    /// its `Range` and `Authorization` values.
+    #[derive(Clone, Debug)]
+    struct SeenRequest {
+        line: String,
+        range: Option<String>,
+        authorization: Option<String>,
+    }
+
+    type SeenRequests = Arc<Mutex<Vec<SeenRequest>>>;
+
+    fn read_head(socket: &mut TcpStream) -> String {
+        let _ = socket.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") {
+            match socket.read(&mut byte) {
+                Ok(1) => head.push(byte[0]),
+                _ => break,
+            }
+        }
+        String::from_utf8_lossy(&head).into_owned()
+    }
+
+    fn header_value(head: &str, name: &str) -> Option<String> {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+    }
+
+    /// A stream server on 127.0.0.1 that answers every request with `body`,
+    /// or the single byte range asked for, until the test process ends.
+    /// `status` replaces the response with an empty one when set.
+    fn serve_ranges(
+        body: Vec<u8>,
+        content_type: &'static str,
+        status: Option<&'static str>,
+    ) -> (std::net::SocketAddr, SeenRequests) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        let address = listener.local_addr().expect("server address");
+        let seen = SeenRequests::default();
+        let seen_by_server = Arc::clone(&seen);
+        let body = Arc::new(body);
+        std::thread::spawn(move || {
+            for socket in listener.incoming() {
+                let Ok(mut socket) = socket else { return };
+                let body = Arc::clone(&body);
+                let seen = Arc::clone(&seen_by_server);
+                std::thread::spawn(move || {
+                    let head = read_head(&mut socket);
+                    let range = header_value(&head, "range");
+                    seen.lock().expect("seen lock").push(SeenRequest {
+                        line: head.lines().next().unwrap_or_default().to_owned(),
+                        range: range.clone(),
+                        authorization: header_value(&head, "authorization"),
+                    });
+                    if let Some(status) = status {
+                        let _ = socket.write_all(
+                            format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .as_bytes(),
+                        );
+                        return;
+                    }
+                    let start = range
+                        .as_deref()
+                        .and_then(|r| r.strip_prefix("bytes="))
+                        .and_then(|r| r.strip_suffix('-'))
+                        .and_then(|r| r.parse::<usize>().ok());
+                    let response = match start {
+                        Some(start) if start >= body.len() => format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        ),
+                        Some(start) => format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len() - 1,
+                            body.len(),
+                            body.len() - start
+                        ),
+                        None => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        ),
+                    };
+                    let _ = socket.write_all(response.as_bytes());
+                    if response.contains("Content-Type") {
+                        let _ = socket.write_all(&body[start.unwrap_or(0)..]);
+                    }
+                    let _ = socket.flush();
+                });
+            }
+        });
+        (address, seen)
+    }
+
+    /// A stream URL with a password and a token, at `path` on `address`.
+    fn secret_url(address: std::net::SocketAddr, path: &str) -> String {
+        format!("http://listener:{PASSWORD}@{address}{path}?token={TOKEN}&sig=abc")
+    }
+
+    /// Sends one GET to `url` with `extra` header lines. Returns the status
+    /// code, the head and the body.
+    fn loopback_get(url: &str, method: &str, extra: &str) -> (u16, String, Vec<u8>) {
+        let rest = url.strip_prefix("http://").expect("loopback URL");
+        let (address, path) = rest.split_at(rest.find('/').expect("path"));
+        let mut socket = TcpStream::connect(address).expect("connect to loopback");
+        socket
+            .set_read_timeout(Some(Duration::from_secs(20)))
+            .expect("timeout");
+        write!(
+            socket,
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{extra}Connection: close\r\n\r\n"
+        )
+        .expect("send request");
+        let mut response = Vec::new();
+        let _ = socket.read_to_end(&mut response);
+        let split = response
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .expect("response head")
+            + 4;
+        let head = String::from_utf8_lossy(&response[..split]).into_owned();
+        let status = head
+            .split(' ')
+            .nth(1)
+            .and_then(|code| code.parse().ok())
+            .expect("status code");
+        (status, head, response[split..].to_vec())
+    }
+
+    fn assert_no_secret(text: &str, upstream: std::net::SocketAddr) {
+        for secret in [TOKEN, "token=", "sig=", "?", PASSWORD, "listener", "@"] {
+            assert!(!text.contains(secret), "{secret:?} leaked in {text:?}");
+        }
+        assert!(
+            !text.contains(&upstream.to_string()),
+            "the stream server leaked in {text:?}"
+        );
+        for option in [
+            "-headers",
+            "-user_agent",
+            "-user-agent",
+            "-cookies",
+            "-auth",
+        ] {
+            assert!(!text.contains(option), "{option} in {text:?}");
+        }
+    }
+
+    /// A stand-in for ffmpeg that writes its arguments, one per line, to a
+    /// file and exits.
+    #[cfg(unix)]
+    struct FakeFfmpeg {
+        dir: std::path::PathBuf,
+        program: std::path::PathBuf,
+        argv: std::path::PathBuf,
+    }
+
+    #[cfg(unix)]
+    impl FakeFfmpeg {
+        fn new(name: &str) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = std::env::temp_dir()
+                .join(format!("cawm-fake-ffmpeg-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("fake ffmpeg dir");
+            let program = dir.join("ffmpeg");
+            let argv = dir.join("argv");
+            std::fs::write(
+                &program,
+                format!("#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\n", argv.display()),
+            )
+            .expect("write fake ffmpeg");
+            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod fake ffmpeg");
+            // Another test thread's fork can briefly hold the script open
+            // for writing (ETXTBSY). Wait until it runs.
+            for _ in 0..100 {
+                match Command::new(&program).status() {
+                    Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    _ => break,
+                }
+            }
+            Self { dir, program, argv }
+        }
+
+        /// Spawns `source` as the engine would and returns the arguments
+        /// the process received.
+        fn record(&self, session: Session, source: AacSource) -> Vec<String> {
+            let _ = std::fs::remove_file(&self.argv);
+            let mut guard = spawn_ffmpeg_aac(session, self.program.as_os_str(), source, 48_000, 2)
+                .expect("spawn fake ffmpeg");
+            guard.child.wait().expect("fake ffmpeg exits");
+            drop(guard);
+            std::fs::read_to_string(&self.argv)
+                .expect("recorded argv")
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeFfmpeg {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The arguments ffmpeg gets for `source`.
+    #[cfg(unix)]
+    fn ffmpeg_argv(fake: &FakeFfmpeg, session: Session, source: AacSource) -> Vec<String> {
+        fake.record(session, source)
+    }
+
+    #[cfg(not(unix))]
+    fn ffmpeg_argv(_fake: &(), _session: Session, source: AacSource) -> Vec<String> {
+        ffmpeg_command(OsStr::new(FFMPEG), &source, 48_000, 2)
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// The input argument: what follows `-i`.
+    fn ffmpeg_input(argv: &[String]) -> &str {
+        let at = argv.iter().position(|arg| arg == "-i").expect("-i");
+        &argv[at + 1]
+    }
+
+    #[test]
+    fn ffmpeg_argv_never_holds_the_stream_url_on_any_route() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        #[cfg(unix)]
+        let fake = FakeFfmpeg::new("routes");
+        #[cfg(not(unix))]
+        let fake = ();
+
+        let mut adts = SINE_AAC.to_vec();
+        adts.truncate(512);
+        let mp4 = SINE_M4A_FASTSTART.to_vec();
+        // (path, content type, body, whether ffmpeg reads it over loopback)
+        let cases: [(&str, &'static str, Vec<u8>, bool); 9] = [
+            ("/live/channel.aac", "audio/aac", adts.clone(), false),
+            (
+                "/live/channel.AACP",
+                "application/octet-stream",
+                adts.clone(),
+                false,
+            ),
+            ("/live/stream", "audio/aacp", adts.clone(), false),
+            (
+                "/live/stream",
+                "application/octet-stream",
+                adts.clone(),
+                false,
+            ),
+            ("/podcast/episode.m4a", "audio/mp4", mp4.clone(), true),
+            ("/podcast/episode.MP4", "video/mp4", mp4.clone(), true),
+            ("/podcast/episode", "audio/mp4", mp4.clone(), true),
+            (
+                "/podcast/episode",
+                "application/octet-stream",
+                mp4.clone(),
+                true,
+            ),
+            ("/live/channel.aac", "audio/mp4", mp4, true),
+        ];
+        for (path, content_type, body, loopback) in cases {
+            let (address, seen) = serve_ranges(body, content_type, None);
+            let url = secret_url(address, path);
+            let route = RUNTIME
+                .block_on(open_route(session, &url))
+                .unwrap_or_else(|err| panic!("{path} {content_type}: {err:#}"));
+            let StreamRoute::Ffmpeg { source, producer } = route else {
+                panic!("{path} {content_type} should go to ffmpeg");
+            };
+            let loopback_url = match &source {
+                AacSource::Loopback(server) => Some(server.local_url().to_owned()),
+                AacSource::Pipe { .. } => None,
+            };
+            let argv = ffmpeg_argv(&fake, session, source);
+            if let Some(producer) = producer {
+                producer.abort();
+                let _ = RUNTIME.block_on(producer);
+            }
+
+            let context = format!("{path} {content_type}: {argv:?}");
+            assert_no_secret(&argv.join(" "), address);
+            let input = ffmpeg_input(&argv);
+            if loopback {
+                let loopback_url = loopback_url.expect(&context);
+                assert_eq!(input, loopback_url, "{context}");
+                let secret = input
+                    .strip_prefix("http://127.0.0.1:")
+                    .and_then(|rest| rest.split_once('/'))
+                    .map(|(_, secret)| secret)
+                    .expect(&context);
+                assert_eq!(secret.len(), 64, "{context}");
+                assert!(secret.bytes().all(|b| b.is_ascii_hexdigit()), "{context}");
+            } else {
+                assert!(loopback_url.is_none(), "{context}");
+                assert_eq!(input, "pipe:0", "{context}");
+            }
+            // The engine, not ffmpeg, sent the token, and only to the server.
+            let seen = seen.lock().expect("seen lock").clone();
+            // An MP4 extension skips the probe, and the fake ffmpeg fetches
+            // nothing, so only probed routes have a request to check.
+            let probed = !is_mp4_url(&url);
+            if probed {
+                assert!(
+                    seen.first()
+                        .is_some_and(|request| request.line.contains(TOKEN)),
+                    "{context}: {seen:?}"
+                );
+            }
+        }
+
+        // MP3 never starts ffmpeg.
+        let (address, _) = serve_ranges(SINE_MP3.to_vec(), "audio/mpeg", None);
+        let route = RUNTIME
+            .block_on(open_route(session, &secret_url(address, "/live.mp3")))
+            .expect("open mp3");
+        assert!(matches!(route, StreamRoute::Symphonia(_)));
+        drop(route);
+        end_test_session();
+    }
+
+    #[test]
+    fn classifies_mp4_by_extension_content_type_or_first_box() {
+        for (content_type, url, sniff) in [
+            (
+                Some("audio/mp4"),
+                "https://h/stream",
+                &b"\0\0\0\x1cftypM4A "[..],
+            ),
+            (None, "https://h/episode.m4a?token=x", &b"\xff\xf1"[..]),
+            (
+                Some("application/octet-stream"),
+                "https://h/s",
+                &b"\0\0\0\x1cftypM4A "[..],
+            ),
+            (None, "https://h/s", &b"\0\0\0\x10moof"[..]),
+            (Some("audio/aacp"), "https://h/s", &b"\0\0\0\x18styp"[..]),
+        ] {
+            assert_eq!(
+                classify_probed_audio(content_type, url, Some(sniff)),
+                ProbedAudio::SeekableMp4,
+                "{content_type:?} {url}"
+            );
+        }
+        assert_eq!(
+            classify_probed_audio(None, "https://h/channel.aac?x=.m4a", Some(b"\xff\xf1")),
+            ProbedAudio::ElementaryAac
+        );
+        assert!(is_mp4_url("https://h/a.M4A#frag"));
+        assert!(!is_mp4_url("https://h/a.aac?file=b.m4a"));
+        assert!(!sniffs_as_mp4(Some(b"\0\0\0\x1cfty")));
+    }
+
+    /// Runs the real ffmpeg on `source` and returns its f32 samples at 48 kHz
+    /// stereo, or `None` when ffmpeg is not installed.
+    fn decode_with_real_ffmpeg(
+        session: Session,
+        source: AacSource,
+    ) -> Option<(Vec<f32>, FfmpegGuard)> {
+        if Command::new(FFMPEG)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("ffmpeg is not installed; skipping");
+            return None;
+        }
+        let mut guard =
+            spawn_ffmpeg_aac(session, OsStr::new(FFMPEG), source, 48_000, 2).expect("spawn ffmpeg");
+        let mut stdout = guard.child.stdout.take().expect("stdout");
+        let mut stderr = guard.child.stderr.take().expect("stderr");
+        let errors = std::thread::spawn(move || {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text);
+            text
+        });
+        let mut pcm = Vec::new();
+        stdout.read_to_end(&mut pcm).expect("read ffmpeg output");
+        let status = guard.child.wait().expect("ffmpeg exits");
+        let errors = errors.join().expect("stderr thread");
+        assert!(status.success(), "ffmpeg failed: {status}: {errors}");
+        let samples = F32leReader::default().decode(&pcm);
+        Some((samples, guard))
+    }
+
+    fn assert_about_one_second(samples: &[f32]) {
+        // One second at 48 kHz stereo, plus or minus the AAC priming frames.
+        assert_frames(samples, 44_000..=52_000);
+    }
+
+    fn assert_frames(samples: &[f32], expected: std::ops::RangeInclusive<usize>) {
+        let frames = samples.len() / 2;
+        assert!(expected.contains(&frames), "decoded {frames} frames");
+        let peak = samples.iter().fold(0f32, |peak, s| peak.max(s.abs()));
+        assert!(peak > 0.1, "decoded silence (peak {peak})");
+    }
+
+    /// Wraps the box list of `m4a` so `moov` sits behind `padding` bytes of
+    /// `free`, far past what one read of the head returns.
+    fn with_free_box_before_moov(m4a: &[u8], padding: usize) -> Vec<u8> {
+        let mut offset = 0;
+        while offset + 8 <= m4a.len() {
+            let size =
+                u32::from_be_bytes(m4a[offset..offset + 4].try_into().expect("size")) as usize;
+            if &m4a[offset + 4..offset + 8] == b"moov" {
+                let mut out = m4a[..offset].to_vec();
+                let free_size = u32::try_from(padding + 8).expect("padding fits");
+                out.extend_from_slice(&free_size.to_be_bytes());
+                out.extend_from_slice(b"free");
+                out.resize(out.len() + padding, 0);
+                out.extend_from_slice(&m4a[offset..]);
+                return out;
+            }
+            offset += size;
+        }
+        panic!("fixture has no moov box");
+    }
+
+    #[test]
+    fn mp4_with_its_index_at_the_end_plays_through_the_loopback_server() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let body = with_free_box_before_moov(SINE_M4A_MOOV_AT_END, 2 * 1024 * 1024);
+        let (address, seen) = serve_ranges(body, "audio/mp4", None);
+        let url = secret_url(address, "/podcast/episode.m4a");
+        let Ok(StreamRoute::Ffmpeg { source, .. }) = RUNTIME.block_on(open_route(session, &url))
+        else {
+            panic!("an .m4a URL goes to ffmpeg");
+        };
+        let AacSource::Loopback(server) = &source else {
+            panic!("MP4 goes through the loopback server");
+        };
+        let local_url = server.local_url().to_owned();
+        let Some((samples, guard)) = decode_with_real_ffmpeg(session, source) else {
+            end_test_session();
+            return;
+        };
+        drop(guard);
+        assert_about_one_second(&samples);
+
+        let seen = seen.lock().expect("seen lock").clone();
+        // ffmpeg seeked past the padding to the index, through the server.
+        assert!(
+            seen.iter().any(|request| request
+                .range
+                .as_deref()
+                .and_then(|r| r.strip_prefix("bytes="))
+                .and_then(|r| r
+                    .trim_end_matches('-')
+                    .split('-')
+                    .next()?
+                    .parse::<usize>()
+                    .ok())
+                .is_some_and(|start| start > 1024 * 1024)),
+            "{seen:?}"
+        );
+        // The first request, then at least the seek.
+        assert!(seen.len() >= 2, "{seen:?}");
+        for request in &seen {
+            assert!(
+                request.line.starts_with("GET /podcast/episode.m4a?token="),
+                "{request:?}"
+            );
+            assert!(request.line.contains(TOKEN), "{request:?}");
+            assert!(
+                request
+                    .authorization
+                    .as_deref()
+                    .is_some_and(|value| value.starts_with("Basic ")),
+                "{request:?}"
+            );
+        }
+
+        // Dropping the guard closed the port.
+        let address = local_url
+            .strip_prefix("http://")
+            .and_then(|rest| rest.split('/').next())
+            .expect("loopback address")
+            .to_owned();
+        let started = Instant::now();
+        while TcpStream::connect(&address).is_ok() {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the loopback port is still open"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        end_test_session();
+    }
+
+    #[test]
+    fn a_probed_audio_mp4_stream_plays_through_the_loopback_server() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let (address, seen) = serve_ranges(SINE_M4A_FASTSTART.to_vec(), "audio/mp4", None);
+        let url = secret_url(address, "/stream");
+        let Ok(StreamRoute::Ffmpeg { source, .. }) = RUNTIME.block_on(open_route(session, &url))
+        else {
+            panic!("audio/mp4 goes to ffmpeg");
+        };
+        assert!(matches!(source, AacSource::Loopback(_)));
+        if let Some((samples, _guard)) = decode_with_real_ffmpeg(session, source) {
+            assert_about_one_second(&samples);
+            // The probe, then ffmpeg's own request.
+            assert!(seen.lock().expect("seen lock").len() >= 2);
+        }
+        end_test_session();
+    }
+
+    #[test]
+    fn an_aac_url_is_piped_to_ffmpeg() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        // ADTS frames concatenate. `-fflags nobuffer` drops what ffmpeg
+        // reads while probing a pipe, about two seconds, so one second
+        // would decode to nothing.
+        let (address, seen) = serve_ranges(SINE_AAC.repeat(10), "audio/aac", None);
+        let url = secret_url(address, "/live/channel.aac");
+        let Ok(StreamRoute::Ffmpeg { source, producer }) =
+            RUNTIME.block_on(open_route(session, &url))
+        else {
+            panic!("an .aac URL goes to ffmpeg");
+        };
+        assert!(matches!(source, AacSource::Pipe { .. }));
+        let decoded = decode_with_real_ffmpeg(session, source);
+        if let Some(producer) = producer {
+            let _ = RUNTIME.block_on(producer);
+        }
+        if let Some((samples, _guard)) = decoded {
+            assert_frames(&samples, 48_000 * 3..=48_000 * 11);
+        }
+        // One connection, opened by the engine.
+        assert_eq!(seen.lock().expect("seen lock").len(), 1);
+        end_test_session();
+    }
+
+    #[test]
+    fn the_loopback_server_serves_only_its_path_and_forwards_ranges() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let body: Vec<u8> = (0..=255u8).cycle().take(10_000).collect();
+        let (address, seen) = serve_ranges(body.clone(), "audio/mp4", None);
+        let server =
+            LoopbackServer::start(session, &secret_url(address, "/a.m4a")).expect("start server");
+        let url = server.local_url().to_owned();
+        let (base, secret) = url.rsplit_once('/').expect("path");
+
+        let (status, _, _) = loopback_get(&format!("{base}/"), "GET", "");
+        assert_eq!(status, 404);
+        let mut wrong = secret.to_owned();
+        wrong.replace_range(..1, if secret.starts_with('0') { "1" } else { "0" });
+        let (status, _, _) = loopback_get(&format!("{base}/{wrong}"), "GET", "");
+        assert_eq!(status, 404);
+        let (status, _, _) = loopback_get(&format!("{url}?{TOKEN}"), "GET", "");
+        assert_eq!(status, 404);
+        let (status, _, _) = loopback_get(&url, "POST", "");
+        assert_eq!(status, 405);
+        assert!(
+            seen.lock().expect("seen lock").is_empty(),
+            "a refused request reached the stream server"
+        );
+
+        let (status, head, served) = loopback_get(&url, "GET", "");
+        assert_eq!(status, 200, "{head}");
+        assert_eq!(served, body);
+        let (status, head, served) = loopback_get(&url, "GET", "Range: bytes=9000-\r\n");
+        assert_eq!(status, 206, "{head}");
+        assert!(
+            head.contains("content-range: bytes 9000-9999/10000"),
+            "{head}"
+        );
+        assert_eq!(served, &body[9000..]);
+        let (status, head, served) = loopback_get(&url, "GET", "Range: bytes=10000-\r\n");
+        assert_eq!(status, 416, "{head}");
+        assert!(served.is_empty());
+        assert_no_secret(&head, address);
+
+        let seen = seen.lock().expect("seen lock").clone();
+        let ranges: Vec<_> = seen.iter().map(|r| r.range.clone()).collect();
+        assert_eq!(
+            ranges,
+            [
+                None,
+                Some("bytes=9000-".to_owned()),
+                Some("bytes=10000-".to_owned())
+            ]
+        );
+        assert_eq!(server.upstream_error(), None);
+        drop(server);
+        end_test_session();
+    }
+
+    #[test]
+    fn loopback_upstream_errors_are_redacted_and_reported_with_the_ffmpeg_exit() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let (address, _) = serve_ranges(Vec::new(), "audio/mp4", Some("403 Forbidden"));
+        let server = LoopbackServer::start(session, &secret_url(address, "/live.m4a"))
+            .expect("start server");
+        let (status, head, _) = loopback_get(server.local_url(), "GET", "");
+        assert_eq!(status, 502, "{head}");
+        assert_no_secret(&head, address);
+
+        let upstream = server.upstream_error().expect("upstream error recorded");
+        assert!(upstream.contains("403"), "{upstream}");
+        assert!(upstream.contains("/live.m4a"), "{upstream}");
+        for secret in [TOKEN, PASSWORD, "sig="] {
+            assert!(!upstream.contains(secret), "{upstream}");
+        }
+
+        #[cfg(unix)]
+        {
+            let fake = FakeFfmpeg::new("upstream-error");
+            let mut guard = spawn_ffmpeg_aac(
+                session,
+                fake.program.as_os_str(),
+                AacSource::Loopback(server),
+                48_000,
+                2,
+            )
+            .expect("spawn fake ffmpeg");
+            let status = guard.child.wait().expect("fake ffmpeg exits");
+            let message = format!("{:#}", guard.exit_error(status));
+            drop(guard);
+            assert!(
+                message.starts_with("ffmpeg exited unexpectedly"),
+                "{message}"
+            );
+            assert!(message.contains("403"), "{message}");
+            set_error(&message);
+            let reported = LAST_ERROR.lock().expect("error lock").clone();
+            for secret in [TOKEN, PASSWORD, "sig="] {
+                assert!(!reported.contains(secret), "{reported}");
+            }
+        }
         end_test_session();
     }
 }
