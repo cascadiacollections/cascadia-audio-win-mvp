@@ -8,7 +8,7 @@
 #![no_main]
 
 use arbitrary::{Arbitrary, Unstructured};
-use cascadia_audio_win_mvp::fuzzing::{fill_samples, queue_counters, reset_queue_counters};
+use cascadia_audio_win_mvp::fuzzing::{fill_samples, queue_counters};
 use cascadia_audio_win_mvp::pcm_queue_with_capacity;
 use libfuzzer_sys::fuzz_target;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,7 +40,6 @@ fn run(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
         return Ok(());
     }
 
-    reset_queue_counters();
     let (mut producer, mut consumer) = pcm_queue_with_capacity(capacity);
     let stop = Arc::new(AtomicBool::new(false));
     let producer_stop = Arc::clone(&stop);
@@ -93,7 +92,7 @@ fn run(u: &mut Unstructured<'_>) -> arbitrary::Result<()> {
     for (index, &sample) in received.iter().enumerate() {
         assert_eq!(sample, index as f32, "sample {index} out of order");
     }
-    assert_eq!(queue_counters(), (0, 0), "counters left behind");
+    assert_eq!(queue_counters(&consumer), (0, 0), "counters left behind");
     Ok(())
 }
 
