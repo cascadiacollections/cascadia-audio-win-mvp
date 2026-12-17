@@ -15,7 +15,7 @@ Stereo `f32`, 100 samples. Building the queue and dropping it afterwards are out
 
 ## Per-call percentiles
 
-divan does not report percentiles, so `cargo bench` also times 200,000 single calls. Each sample includes one `Instant::now` pair (about 20 ns). In the uncontended cases the ring is refilled with one callback's worth before each call, untimed. In `fill_output_contended` a producer thread pushes chunks of 1 to 64 samples into a 2^20-sample ring, so the callback's counter decrements race the producer's increments. Calls are 10 µs apart (untimed). The contended reads are slower mostly because the samples were just written on another core and come out of shared cache.
+divan does not report percentiles, so `cargo bench` also times 200,000 single calls. Each sample includes one `Instant::now` pair (about 20 ns). In the uncontended cases the ring is refilled with one callback's worth before each call, untimed. In `fill_output_contended` a producer thread pushes chunks of 1 to 64 samples into a 2^20-sample ring, so the callback updates the telemetry while the producer keeps counting new chunks. Calls are 10 µs apart (untimed). The contended reads are slower mostly because the samples were just written on another core and come out of shared cache.
 
 | Case | Frames | Median | p95 | p99 | Worst |
 | --- | --- | --- | --- | --- | --- |
@@ -39,8 +39,19 @@ Counting a chunk before its length record is committed changed none of these num
 | `fill_output_contended` | 480 | 798 → 801 ns | 1.28 → 1.27 µs | 1.79 → 1.74 µs |
 | `fill_output_contended` | 1024 | 1.37 → 1.38 µs | 2.13 → 2.10 µs | 3.08 → 3.05 µs |
 
-## Follow-up: counters without compare-exchange
+## Per-queue counters
 
-The callback subtracts from `BUFFERED_SAMPLES` and `QUEUED_BUFFERS` with a compare-exchange loop that stops at zero. The loop is lock-free, not wait-free. It retries whenever the producer's increment or a session reset lands between its load and its exchange, so under contention a callback's step count is bounded only by how often the producer pushes.
+Each queue now keeps its own running totals: `pushed`, written only by the producer, and `consumed`, written only by the callback. The telemetry reports their difference for the current session's newest queue. Each side updates its totals with a load and a store on its own cache line, so the callback no longer runs the compare-exchange loop on counters the producer also writes. Its telemetry work is now a fixed number of steps.
 
-The floor exists because the counters are process-wide and `Session::begin` zeroes them while an old callback may still be subtracting. Each queue could instead own two monotonic counters, both written by a single thread: `pushed` by the producer and `consumed` by the callback. Both become plain `fetch_add` or `store` operations with no retry. Telemetry would read the active queue's `pushed - consumed`. A reset would replace the active queue instead of zeroing shared counters, so leftovers from a dropped queue, a stale producer, or a reconnect could no longer leak into the next session. That changes how telemetry finds the active queue, so it is a separate change from this fix.
+Same harness, on a different host from the tables above (a faster 4-vCPU container). The before and after binaries were run alternately, three times each; the ranges are the lowest and highest of the three runs.
+
+| Case | Frames | Median before | Median after | p99 before | p99 after |
+| --- | --- | --- | --- | --- | --- |
+| `copy_into` (unchanged code) | 480 | 103 ns | 103 ns | 126–140 ns | 120–137 ns |
+| `copy_into` (unchanged code) | 1024 | 162–163 ns | 161–162 ns | 178–202 ns | 178–214 ns |
+| `fill_output` | 480 | 123–124 ns | 111 ns | 148–162 ns | 120–149 ns |
+| `fill_output` | 1024 | 183 ns | 168–169 ns | 195–226 ns | 186–215 ns |
+| `fill_output_contended` | 480 | 804–879 ns | 811–863 ns | 1.51–1.97 µs | 1.70–1.95 µs |
+| `fill_output_contended` | 1024 | 1.19–1.44 µs | 1.25–1.46 µs | 2.79–3.49 µs | 2.95–3.12 µs |
+
+The telemetry share of an uncontended callback drops from about 20 ns to about 8 ns. With a producer pushing alongside, the cost is dominated by reading samples just written on another core, and the change is within run-to-run noise.

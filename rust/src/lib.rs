@@ -41,7 +41,6 @@ static PLAYING: AtomicBool = AtomicBool::new(false);
 static VOLUME_BITS: AtomicU32 = AtomicU32::new(f32::to_bits(1.0));
 static DECODED_PACKETS: AtomicU64 = AtomicU64::new(0);
 static DECODE_ERRORS: AtomicU64 = AtomicU64::new(0);
-static QUEUED_BUFFERS: AtomicU64 = AtomicU64::new(0);
 static UNDERRUNS: AtomicU64 = AtomicU64::new(0);
 static LATENCY_MS: AtomicU64 = AtomicU64::new(0);
 static RECONNECTS: AtomicU64 = AtomicU64::new(0);
@@ -187,14 +186,23 @@ impl Session {
         let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         DECODED_PACKETS.store(0, Ordering::SeqCst);
         DECODE_ERRORS.store(0, Ordering::SeqCst);
-        QUEUED_BUFFERS.store(0, Ordering::SeqCst);
         UNDERRUNS.store(0, Ordering::SeqCst);
         LATENCY_MS.store(0, Ordering::SeqCst);
         RECONNECTS.store(0, Ordering::SeqCst);
-        BUFFERED_SAMPLES.store(0, Ordering::SeqCst);
+        *active_queue() = None;
         clear_error();
         set_state(PlaybackState::Starting);
         Some(Self { generation })
+    }
+
+    /// Makes `queue` the one the telemetry reports, unless a newer session
+    /// has begun. A reconnect attaches its new queue in place of the old
+    /// one, so audio left in a dropped queue is never reported.
+    fn attach_queue(self, queue: &Arc<QueueCounters>) {
+        let _guard = lock_session();
+        if self.is_current() {
+            *active_queue() = Some(Arc::clone(queue));
+        }
     }
 
     fn is_current(self) -> bool {
@@ -254,8 +262,7 @@ impl Session {
     }
 }
 
-fn update_latency(sample_rate: u32, channels: usize) {
-    let buffered_samples = BUFFERED_SAMPLES.load(Ordering::Relaxed);
+fn update_latency(buffered_samples: u64, sample_rate: u32, channels: usize) {
     let samples_per_second = u64::from(sample_rate).saturating_mul(channels as u64);
     let latency_ms = buffered_samples
         .saturating_mul(1000)
@@ -264,40 +271,81 @@ fn update_latency(sample_rate: u32, channels: usize) {
     LATENCY_MS.store(latency_ms, Ordering::Relaxed);
 }
 
-static BUFFERED_SAMPLES: AtomicU64 = AtomicU64::new(0);
+/// Running totals for one side of a PCM queue. Only that side's thread
+/// writes them, so each update is a load and a store, never a
+/// read-modify-write that could retry. Aligned so the producer's totals and
+/// the callback's do not share a cache line.
+#[derive(Default)]
+#[repr(align(64))]
+struct SideTotals {
+    samples: AtomicU64,
+    chunks: AtomicU64,
+}
 
-/// Subtracts `count` from `counter`, stopping at zero.
-///
-/// The floor matters when [`Session::begin`] resets the counters while an
-/// earlier session's callback is still subtracting what it played. A chunk
-/// the callback can see has always been counted already (see
-/// `PcmProducer::push_piece`), so within one session the floor is never hit.
-///
-/// Lock-free but not wait-free: the compare-exchange retries when the
-/// producer's increment, a session reset, or a spurious failure lands
-/// between the load and the exchange. Each retry means another thread made
-/// progress, and the producer adds at most once per chunk.
-fn saturating_sub_atomic(counter: &AtomicU64, count: u64) {
-    if count == 0 {
-        return;
-    }
-    let mut current = counter.load(Ordering::Relaxed);
-    while let Err(actual) = counter.compare_exchange_weak(
-        current,
-        current.saturating_sub(count),
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    ) {
-        current = actual;
+impl SideTotals {
+    /// Adds to the totals. Call only from the side's own thread.
+    fn add(&self, samples: u64, chunks: u64, order: Ordering) {
+        let total = self.samples.load(Ordering::Relaxed);
+        self.samples.store(total.wrapping_add(samples), order);
+        let total = self.chunks.load(Ordering::Relaxed);
+        self.chunks.store(total.wrapping_add(chunks), order);
     }
 }
 
-fn consume_buffered_samples(count: u64) {
-    saturating_sub_atomic(&BUFFERED_SAMPLES, count);
+/// What one PCM queue has taken in and played out, for the playback
+/// telemetry.
+///
+/// The producer adds each chunk to `pushed` before publishing it, and the
+/// callback adds what it took to `consumed`. Both only grow, so what is
+/// still queued is their difference. Nothing is ever reset or shared with
+/// another queue: a reconnect or a new session gets a new queue, and audio
+/// left in an old one cannot leak into its telemetry.
+#[derive(Default)]
+struct QueueCounters {
+    pushed: SideTotals,
+    consumed: SideTotals,
+    /// Set when the callback side is dropped. Nothing left in the ring will
+    /// play, so the queue reports nothing buffered from then on.
+    abandoned: AtomicBool,
 }
 
-fn consume_queued_buffers(count: u64) {
-    saturating_sub_atomic(&QUEUED_BUFFERS, count);
+impl QueueCounters {
+    /// Samples and chunks pushed but not yet played. Callable from any
+    /// thread.
+    ///
+    /// `consumed` is read first, with Acquire, pairing with the callback's
+    /// Release stores. The callback only plays a chunk after its Acquire
+    /// load of the ring's write position, which the producer Release-stored
+    /// after counting the chunk in `pushed`. So the `pushed` totals read
+    /// afterwards already include everything in the `consumed` totals, and
+    /// the difference cannot go negative.
+    fn queued(&self) -> (u64, u64) {
+        if self.abandoned.load(Ordering::Acquire) {
+            return (0, 0);
+        }
+        let consumed_samples = self.consumed.samples.load(Ordering::Acquire);
+        let consumed_chunks = self.consumed.chunks.load(Ordering::Acquire);
+        let pushed_samples = self.pushed.samples.load(Ordering::Relaxed);
+        let pushed_chunks = self.pushed.chunks.load(Ordering::Relaxed);
+        (
+            pushed_samples.saturating_sub(consumed_samples),
+            pushed_chunks.saturating_sub(consumed_chunks),
+        )
+    }
+}
+
+/// The queue the playback telemetry reports: the current session's newest.
+static ACTIVE_QUEUE: Mutex<Option<Arc<QueueCounters>>> = Mutex::new(None);
+
+fn active_queue() -> MutexGuard<'static, Option<Arc<QueueCounters>>> {
+    ACTIVE_QUEUE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Samples and chunks queued in the active queue, or none without one.
+fn active_queue_counts() -> (u64, u64) {
+    active_queue()
+        .as_ref()
+        .map_or((0, 0), |queue| queue.queued())
 }
 
 fn stop_requested() -> bool {
@@ -337,6 +385,7 @@ pub struct PcmProducer {
     samples: rtrb::Producer<f32>,
     lengths: rtrb::Producer<u32>,
     finished: Arc<AtomicBool>,
+    counters: Arc<QueueCounters>,
 }
 
 /// The callback side of [`PcmProducer`].
@@ -346,16 +395,20 @@ pub struct PcmConsumer {
     /// Samples still owed from the chunk whose length was already popped.
     pending: u32,
     finished: Arc<AtomicBool>,
+    counters: Arc<QueueCounters>,
 }
 
 /// Ring large enough to hold `prebuffer_samples` plus several max-sized chunks,
 /// so the producer can commit the chunk that crosses the prebuffer target
-/// before the callback exists to drain it.
-fn pcm_queue(prebuffer_samples: usize) -> (PcmProducer, PcmConsumer) {
+/// before the callback exists to drain it. The playback telemetry reports
+/// this queue from now on, unless `session` has been superseded.
+fn pcm_queue(session: Session, prebuffer_samples: usize) -> (PcmProducer, PcmConsumer) {
     let samples = prebuffer_samples
         .saturating_add(MAX_PCM_PUSH.saturating_mul(4))
         .max(MAX_PCM_PUSH.saturating_mul(2));
-    pcm_queue_with_capacity(samples)
+    let queue = pcm_queue_with_capacity(samples);
+    session.attach_queue(&queue.0.counters);
+    queue
 }
 
 /// A ring with room for `samples` plus the length records of those chunks.
@@ -364,17 +417,20 @@ pub fn pcm_queue_with_capacity(samples: usize) -> (PcmProducer, PcmConsumer) {
     let (sample_producer, sample_consumer) = rtrb::RingBuffer::new(samples);
     let (length_producer, length_consumer) = rtrb::RingBuffer::new(LENGTH_RECORDS);
     let finished = Arc::new(AtomicBool::new(false));
+    let counters = Arc::new(QueueCounters::default());
     (
         PcmProducer {
             samples: sample_producer,
             lengths: length_producer,
             finished: Arc::clone(&finished),
+            counters: Arc::clone(&counters),
         },
         PcmConsumer {
             samples: sample_consumer,
             lengths: length_consumer,
             pending: 0,
             finished,
+            counters,
         },
     )
 }
@@ -385,8 +441,8 @@ impl PcmProducer {
     /// Returns false when `active` is false or the consumer has been dropped,
     /// including halfway through a chunk. A chunk length is published only
     /// after that piece is fully copied, so the callback does not play a
-    /// partial piece. Each piece is added to the playback counters before its
-    /// length is published, so the callback never subtracts a piece that has
+    /// partial piece. Each piece is added to the queue's pushed totals before
+    /// its length is published, so the callback never plays a piece that has
     /// not been counted.
     ///
     /// Pieces are at most [`MAX_PCM_PUSH`] samples and never longer than the
@@ -426,21 +482,20 @@ impl PcmProducer {
                 return false;
             }
             // Reserve the record first and count the chunk before committing
-            // it. Once the record is committed the callback can consume the
-            // chunk and subtract it at once; counted any later, the
-            // subtraction would saturate at zero and the late increment
-            // would stay behind as phantom buffered audio. A reservation
-            // that fails, or a push stopped before this point, counts
-            // nothing, and nothing after the reservation can fail.
+            // it. Once the record is committed the callback can play the
+            // chunk and count it as consumed at once, and the telemetry
+            // must never see more consumed than pushed. A reservation that
+            // fails, or a push stopped before this point, counts nothing,
+            // and nothing after the reservation can fail.
             //
             // Relaxed is enough. `commit_all` stores the ring's write
             // position with Release, and the callback loads it with Acquire
-            // before it can see this record, so these increments happen
-            // before its decrements. Coherence then makes each decrement
-            // read a value that already includes them.
+            // before it can see this record, so this count happens before
+            // the callback's (see `QueueCounters::queued`).
             if let Ok(mut record) = self.lengths.write_chunk(1) {
-                BUFFERED_SAMPLES.fetch_add(samples.len() as u64, Ordering::Relaxed);
-                QUEUED_BUFFERS.fetch_add(1, Ordering::Relaxed);
+                self.counters
+                    .pushed
+                    .add(samples.len() as u64, 1, Ordering::Relaxed);
                 let (slot, _) = record.as_mut_slices();
                 slot.fill(len);
                 record.commit_all();
@@ -471,6 +526,13 @@ fn length_published() {
     if let Some(mut hook) = hook {
         hook();
         ON_LENGTH_PUBLISHED.with_borrow_mut(|slot| *slot = Some(hook));
+    }
+}
+
+impl Drop for PcmConsumer {
+    fn drop(&mut self) {
+        // Whatever is left in the ring will not play.
+        self.counters.abandoned.store(true, Ordering::Release);
     }
 }
 
@@ -564,9 +626,18 @@ impl PcmConsumer {
         if fill.gap {
             UNDERRUNS.fetch_add(1, Ordering::Relaxed);
         }
-        consume_queued_buffers(fill.chunks);
-        consume_buffered_samples(fill.samples);
-        update_latency(sample_rate, channels);
+        let counters = &*self.counters;
+        if fill.samples > 0 || fill.chunks > 0 {
+            // Release: see `QueueCounters::queued`.
+            counters
+                .consumed
+                .add(fill.samples, fill.chunks, Ordering::Release);
+        }
+        // This thread wrote `consumed`, and has already seen every count
+        // in `pushed` that covers what it played.
+        let pushed = counters.pushed.samples.load(Ordering::Relaxed);
+        let consumed = counters.consumed.samples.load(Ordering::Relaxed);
+        update_latency(pushed.saturating_sub(consumed), sample_rate, channels);
         fill
     }
 
@@ -722,7 +793,7 @@ pub unsafe extern "C" fn cascadia_audio_debug_counters(
     unsafe {
         *decoded_packets = DECODED_PACKETS.load(Ordering::SeqCst);
         *decode_errors = DECODE_ERRORS.load(Ordering::SeqCst);
-        *queued_buffers = QUEUED_BUFFERS.load(Ordering::SeqCst);
+        *queued_buffers = active_queue_counts().1;
     }
 
     1
@@ -1447,7 +1518,7 @@ fn decode_and_play(
     let output_sample_rate = config.sample_rate;
 
     let prebuffer_samples = (output_sample_rate as usize).saturating_mul(output_channels) * 4;
-    let (pcm_tx, mut pcm_rx) = pcm_queue(prebuffer_samples);
+    let (pcm_tx, mut pcm_rx) = pcm_queue(session, prebuffer_samples);
     // Set by the callback once the decoder has finished and every committed
     // sample has been copied to the device.
     let drained = Arc::new(AtomicBool::new(false));
@@ -1771,7 +1842,8 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource, stall: &StallWatch) ->
 
     let prebuffer_samples = (output_sample_rate as usize).saturating_mul(output_channels) * 4;
     let prebuffer_frames = 96usize;
-    let (pcm_tx, mut pcm_rx) = pcm_queue(prebuffer_samples);
+    let (pcm_tx, mut pcm_rx) = pcm_queue(session, prebuffer_samples);
+    let queue = Arc::clone(&pcm_tx.counters);
 
     let mut ffmpeg = spawn_ffmpeg_aac(
         session,
@@ -1844,6 +1916,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource, stall: &StallWatch) ->
         session,
         &mut ffmpeg,
         stall,
+        &queue,
         prebuffer_samples as u64,
         prebuffer_frames as u64,
     ) {
@@ -1894,7 +1967,7 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource, stall: &StallWatch) ->
 }
 
 /// Waits until ffmpeg has queued `samples` samples or `chunks` chunks of
-/// PCM, or playback stops. Fails if ffmpeg exits first, or if the stall
+/// PCM in `queue`, or playback stops. Fails if ffmpeg exits first, or if the stall
 /// ceiling passes: ffmpeg that never writes a sample (a stream that
 /// trickles, or that it cannot decode) used to keep the session in
 /// `Buffering` for good.
@@ -1902,6 +1975,7 @@ fn wait_for_ffmpeg_prebuffer(
     session: Session,
     ffmpeg: &mut FfmpegGuard,
     stall: &StallWatch,
+    queue: &QueueCounters,
     samples: u64,
     chunks: u64,
 ) -> Result<()> {
@@ -1910,9 +1984,8 @@ fn wait_for_ffmpeg_prebuffer(
             return Err(ffmpeg.exit_error(status));
         }
         stall.check()?;
-        if BUFFERED_SAMPLES.load(Ordering::Relaxed) >= samples
-            || QUEUED_BUFFERS.load(Ordering::Relaxed) >= chunks
-        {
+        let (queued_samples, queued_chunks) = queue.queued();
+        if queued_samples >= samples || queued_chunks >= chunks {
             break;
         }
         std::thread::sleep(Duration::from_millis(10));
@@ -2871,18 +2944,10 @@ pub mod fuzzing {
         set_error(message);
     }
 
-    /// Zeroes the playback counters the PCM ring updates.
-    pub fn reset_queue_counters() {
-        BUFFERED_SAMPLES.store(0, Ordering::SeqCst);
-        QUEUED_BUFFERS.store(0, Ordering::SeqCst);
-    }
-
-    /// Buffered samples and queued chunks, as the telemetry reports them.
-    pub fn queue_counters() -> (u64, u64) {
-        (
-            BUFFERED_SAMPLES.load(Ordering::SeqCst),
-            QUEUED_BUFFERS.load(Ordering::SeqCst),
-        )
+    /// Samples and chunks queued in `consumer`'s ring, as the telemetry
+    /// reports them.
+    pub fn queue_counters(consumer: &PcmConsumer) -> (u64, u64) {
+        consumer.counters.queued()
     }
 
     pub fn fill_samples(fill: &CallbackFill) -> (u64, bool, bool) {
@@ -3343,7 +3408,6 @@ mod tests {
     #[test]
     fn callback_fill_carries_samples_across_callbacks_and_pads_silence() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
         let (mut producer, mut consumer) = pcm_queue_with_capacity(4096);
         let samples: Vec<f32> = (0..3000).map(|i| i as f32).collect();
         assert!(producer.push(&samples, || true));
@@ -3367,7 +3431,6 @@ mod tests {
     #[test]
     fn underrun_writes_silence_without_counting_a_finished_stream() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
         let (producer, mut consumer) = pcm_queue_with_capacity(128);
         let mut output = vec![0.5f32; 32];
         let fill = consumer.copy_into(&mut output, 1.0);
@@ -3387,7 +3450,6 @@ mod tests {
     #[test]
     fn producer_and_consumer_interleave_without_tearing() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
         let (mut producer, mut consumer) = pcm_queue_with_capacity(256);
         let total = 20_000usize;
         let producer_thread = std::thread::spawn(move || {
@@ -3415,7 +3477,6 @@ mod tests {
     #[test]
     fn stop_discards_an_uncommitted_chunk_and_unblocks_the_producer() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
         let active = Arc::new(AtomicBool::new(true));
         let (mut producer, mut consumer) = pcm_queue_with_capacity(64);
         // Fill the ring, so the next push waits with nothing published.
@@ -3448,9 +3509,8 @@ mod tests {
     #[test]
     fn a_chunk_longer_than_the_ring_still_reaches_the_callback() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
-        set_queue_counters(0, 0);
         let (mut producer, mut consumer) = pcm_queue_with_capacity(0);
+        let counters = Arc::clone(&consumer.counters);
         let samples: Vec<f32> = (0..77).map(|i| i as f32).collect();
         let expected = samples.clone();
         let stop = Arc::new(AtomicBool::new(false));
@@ -3476,13 +3536,12 @@ mod tests {
         }
         assert!(producer_thread.join().expect("producer thread"));
         assert_eq!(played, expected);
-        assert_eq!(queue_counters(), (0, 0));
+        assert_eq!(counters.queued(), (0, 0));
     }
 
     #[test]
     fn copy_into_applies_volume() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
         let (mut producer, mut consumer) = pcm_queue_with_capacity(32);
         assert!(producer.push(&[2.0, -2.0], || true));
         drop(producer);
@@ -3510,17 +3569,14 @@ mod tests {
     #[test]
     fn latency_uses_the_exact_sample_rate() {
         let _guard = lock_global_state();
-        let buffered_before = BUFFERED_SAMPLES.swap(11025, Ordering::SeqCst);
-        update_latency(11025, 1);
+        update_latency(11025, 11025, 1);
         assert_eq!(LATENCY_MS.load(Ordering::SeqCst), 1000);
 
-        BUFFERED_SAMPLES.store(800, Ordering::SeqCst);
-        update_latency(800, 1);
+        update_latency(800, 800, 1);
         assert_eq!(LATENCY_MS.load(Ordering::SeqCst), 1000);
 
-        update_latency(0, 2);
+        update_latency(800, 0, 2);
         assert_eq!(LATENCY_MS.load(Ordering::SeqCst), 0);
-        BUFFERED_SAMPLES.store(buffered_before, Ordering::SeqCst);
     }
 
     #[test]
@@ -3542,18 +3598,6 @@ mod tests {
             .map(|chunk| chunk.as_ref().map_or(0, Bytes::len))
             .sum();
         assert!(total >= 5);
-    }
-
-    fn queue_counters() -> (u64, u64) {
-        (
-            BUFFERED_SAMPLES.load(Ordering::SeqCst),
-            QUEUED_BUFFERS.load(Ordering::SeqCst),
-        )
-    }
-
-    fn set_queue_counters(buffered_samples: u64, queued_buffers: u64) {
-        BUFFERED_SAMPLES.store(buffered_samples, Ordering::SeqCst);
-        QUEUED_BUFFERS.store(queued_buffers, Ordering::SeqCst);
     }
 
     /// Runs `hook` on the producer's thread each time a chunk's length is
@@ -3588,21 +3632,21 @@ mod tests {
 
     /// The counter-publication race: the callback runs on the producer's
     /// thread at the instant the chunk's length becomes visible, before
-    /// `push` returns. Everything it takes must already be counted, or the
-    /// decrement saturates at zero and the late increment is never undone.
+    /// `push` returns. Everything it takes must already be counted as
+    /// pushed, or the telemetry would see more played than queued.
     #[test]
     fn a_chunk_is_counted_before_the_callback_can_take_it() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
-        set_queue_counters(0, 0);
         let (mut producer, consumer) = pcm_queue_with_capacity(4096);
+        let counters = Arc::clone(&consumer.counters);
         let consumer = Rc::new(RefCell::new(consumer));
         let seen = Rc::new(RefCell::new(Vec::new()));
         let _hook = {
             let consumer = Rc::clone(&consumer);
             let seen = Rc::clone(&seen);
+            let counters = Arc::clone(&counters);
             on_length_published(move || {
-                let counted = queue_counters();
+                let counted = counters.queued();
                 let mut output = [0.0f32; 4096];
                 let fill = consumer
                     .borrow_mut()
@@ -3619,7 +3663,7 @@ mod tests {
             "the callback took a chunk before it was counted"
         );
         assert_eq!(
-            queue_counters(),
+            counters.queued(),
             (0, 0),
             "phantom buffered audio after a full drain"
         );
@@ -3628,13 +3672,12 @@ mod tests {
     #[test]
     fn partial_reads_release_exactly_what_each_callback_took() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
-        set_queue_counters(0, 0);
         let (mut producer, mut consumer) = pcm_queue_with_capacity(4096);
+        let counters = Arc::clone(&consumer.counters);
         let samples: Vec<f32> = (0..1500).map(|i| i as f32).collect();
         assert!(producer.push(&samples[..1000], || true));
         assert!(producer.push(&samples[1000..], || true));
-        assert_eq!(queue_counters(), (1500, 2));
+        assert_eq!(counters.queued(), (1500, 2));
 
         // 300 samples a callback. The first chunk ends inside the fourth
         // callback and the second at the end of the fifth.
@@ -3644,7 +3687,7 @@ mod tests {
             let fill = consumer.fill_output(&mut output, 1.0, 48_000, 2);
             assert_eq!(fill.samples, 300);
             played.extend_from_slice(&output);
-            assert_eq!(queue_counters(), after);
+            assert_eq!(counters.queued(), after);
         }
         assert_eq!(played, samples);
     }
@@ -3652,34 +3695,32 @@ mod tests {
     #[test]
     fn a_full_drain_leaves_nothing_buffered_or_queued() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
-        set_queue_counters(0, 0);
         // Split into three pieces by `push`.
         let total = MAX_PCM_PUSH * 2 + 1000;
         let (mut producer, mut consumer) = pcm_queue_with_capacity(total);
+        let counters = Arc::clone(&consumer.counters);
         let samples: Vec<f32> = (0..total).map(|i| i as f32).collect();
         assert!(producer.push(&samples, || true));
-        assert_eq!(queue_counters(), (total as u64, 3));
+        assert_eq!(counters.queued(), (total as u64, 3));
         drop(producer);
 
         assert_eq!(drain(&mut consumer, 960), samples);
-        assert_eq!(queue_counters(), (0, 0));
+        assert_eq!(counters.queued(), (0, 0));
         let fill = consumer.fill_output(&mut [0.0; 960], 1.0, 48_000, 2);
         assert!(fill.drained);
-        assert_eq!(queue_counters(), (0, 0));
+        assert_eq!(counters.queued(), (0, 0));
     }
 
     #[test]
     fn a_push_cancelled_on_a_full_length_ring_counts_nothing() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
-        set_queue_counters(0, 0);
         let (mut producer, mut consumer) = pcm_queue_with_capacity(LENGTH_RECORDS + 64);
+        let counters = Arc::clone(&consumer.counters);
         for i in 0..LENGTH_RECORDS {
             assert!(producer.push(&[i as f32], || true));
         }
         let records = LENGTH_RECORDS as u64;
-        assert_eq!(queue_counters(), (records, records));
+        assert_eq!(counters.queued(), (records, records));
 
         // The samples fit but the length record does not, so the push waits
         // for a record until the session stops.
@@ -3690,7 +3731,7 @@ mod tests {
         });
         assert!(!pushed);
         assert_eq!(
-            queue_counters(),
+            counters.queued(),
             (records, records),
             "a cancelled push was counted"
         );
@@ -3698,17 +3739,16 @@ mod tests {
         drop(producer);
         let expected: Vec<f32> = (0..LENGTH_RECORDS).map(|i| i as f32).collect();
         assert_eq!(drain(&mut consumer, 512), expected);
-        assert_eq!(queue_counters(), (0, 0));
+        assert_eq!(counters.queued(), (0, 0));
     }
 
     #[test]
     fn concurrent_push_and_drain_wraps_both_rings_and_reconciles_the_counters() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
-        set_queue_counters(0, 0);
         // An odd capacity, and three times as many chunks as there are length
         // records, so both rings wrap many times at varying offsets.
         let (mut producer, mut consumer) = pcm_queue_with_capacity(257);
+        let counters = Arc::clone(&consumer.counters);
         let sizes: Vec<usize> = (0..3 * LENGTH_RECORDS).map(|i| 1 + (i * 37) % 97).collect();
         let total: usize = sizes.iter().sum();
         let producer_thread = std::thread::spawn(move || {
@@ -3725,19 +3765,17 @@ mod tests {
 
         let expected: Vec<f32> = (0..total).map(|v| v as f32).collect();
         assert_eq!(played, expected);
-        // Every increment is matched by a decrement, so a saturated decrement
-        // anywhere in the run would leave a remainder here.
-        assert_eq!(queue_counters(), (0, 0));
+        // Everything pushed was played, so the totals must match exactly.
+        assert_eq!(counters.queued(), (0, 0));
     }
 
     #[test]
     fn dropping_the_consumer_unblocks_the_producer_without_counting_its_chunk() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
-        set_queue_counters(0, 0);
         let (mut producer, consumer) = pcm_queue_with_capacity(64);
+        let counters = Arc::clone(&consumer.counters);
         assert!(producer.push(&[1.0; 64], || true));
-        assert_eq!(queue_counters(), (64, 1));
+        assert_eq!(counters.queued(), (64, 1));
 
         let (waiting_tx, waiting_rx) = mpsc::channel();
         let producer_thread = std::thread::spawn(move || {
@@ -3755,16 +3793,24 @@ mod tests {
         drop(consumer);
 
         assert!(!producer_thread.join().expect("producer thread"));
-        assert_eq!(queue_counters(), (64, 1), "an abandoned push was counted");
+        assert_eq!(
+            pushed_totals(&counters),
+            (64, 1),
+            "an abandoned push was counted"
+        );
+        assert_eq!(
+            counters.queued(),
+            (0, 0),
+            "a dropped consumer still reports audio"
+        );
     }
 
     #[test]
     fn stopping_mid_push_counts_only_the_pieces_already_published() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
-        set_queue_counters(0, 0);
         // Two pieces fit. The third finds the ring full and the session stops.
         let (mut producer, mut consumer) = pcm_queue_with_capacity(MAX_PCM_PUSH * 2 + 5);
+        let counters = Arc::clone(&consumer.counters);
         let samples: Vec<f32> = (0..MAX_PCM_PUSH * 3).map(|i| i as f32).collect();
         let mut calls = 0;
         let pushed = producer.push(&samples, || {
@@ -3772,58 +3818,103 @@ mod tests {
             calls <= 8
         });
         assert!(!pushed);
-        assert_eq!(queue_counters(), ((MAX_PCM_PUSH * 2) as u64, 2));
+        assert_eq!(counters.queued(), ((MAX_PCM_PUSH * 2) as u64, 2));
 
         drop(producer);
         assert_eq!(drain(&mut consumer, 960), samples[..MAX_PCM_PUSH * 2]);
-        assert_eq!(queue_counters(), (0, 0));
+        assert_eq!(counters.queued(), (0, 0));
     }
 
+    fn pushed_totals(counters: &QueueCounters) -> (u64, u64) {
+        (
+            counters.pushed.samples.load(Ordering::SeqCst),
+            counters.pushed.chunks.load(Ordering::SeqCst),
+        )
+    }
+
+    /// The queued buffers `cascadia_audio_debug_counters` reports.
+    fn reported_queued_buffers() -> u64 {
+        let (mut decoded, mut errors, mut queued) = (0, 0, 0);
+        // SAFETY: each pointer is to a live local.
+        let written =
+            unsafe { cascadia_audio_debug_counters(&mut decoded, &mut errors, &mut queued) };
+        assert_eq!(written, 1);
+        queued
+    }
+
+    /// A reconnect builds a new queue in the same session. Audio left in
+    /// the old one, which will never play, must not be reported.
     #[test]
-    fn a_new_session_starts_with_empty_queue_counters() {
+    fn telemetry_reports_only_the_sessions_newest_queue() {
         let _guard = lock_global_state();
-        let _restore = restore_queue_counters();
-        set_queue_counters(0, 0);
-        // The old session stops with audio still queued and its ring dropped.
-        let (mut producer, consumer) = pcm_queue_with_capacity(128);
+        let session = begin_test_session();
+        assert_eq!(active_queue_counts(), (0, 0));
+
+        let (mut producer, consumer) = pcm_queue(session, 0);
         assert!(producer.push(&[1.0; 100], || true));
+        assert_eq!(active_queue_counts(), (100, 1));
+        assert_eq!(reported_queued_buffers(), 1);
+
+        // The reconnect's queue takes over while the old one is still
+        // being torn down.
+        let (mut next_producer, mut next_consumer) = pcm_queue(session, 0);
+        assert_eq!(active_queue_counts(), (0, 0), "the old queue leaked");
+        assert!(next_producer.push(&[1.0; 30], || true));
+        assert!(next_producer.push(&[1.0; 20], || true));
+        assert_eq!(active_queue_counts(), (50, 2));
+        assert_eq!(reported_queued_buffers(), 2);
         drop(consumer);
         drop(producer);
-        assert_eq!(queue_counters(), (100, 1));
+        assert_eq!(active_queue_counts(), (50, 2));
 
-        let _session = begin_test_session();
-        assert_eq!(queue_counters(), (0, 0));
-        let (mut producer, mut consumer) = pcm_queue_with_capacity(128);
-        assert!(producer.push(&[1.0; 100], || true));
-        drop(producer);
-        assert_eq!(drain(&mut consumer, 64).len(), 100);
-        assert_eq!(queue_counters(), (0, 0));
+        drop(next_producer);
+        assert_eq!(drain(&mut next_consumer, 64).len(), 50);
+        assert_eq!(active_queue_counts(), (0, 0));
+        assert_eq!(reported_queued_buffers(), 0);
         end_test_session();
     }
 
     #[test]
-    fn saturating_sub_atomic_clamps_at_zero_and_ignores_zero() {
-        let counter = AtomicU64::new(5);
-        saturating_sub_atomic(&counter, 0);
-        assert_eq!(counter.load(Ordering::SeqCst), 5);
-        saturating_sub_atomic(&counter, 3);
-        assert_eq!(counter.load(Ordering::SeqCst), 2);
-        saturating_sub_atomic(&counter, 7);
-        assert_eq!(counter.load(Ordering::SeqCst), 0);
+    fn a_dropped_consumer_reports_nothing_buffered() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let (mut producer, consumer) = pcm_queue(session, 0);
+        assert!(producer.push(&[1.0; 100], || true));
+        assert_eq!(active_queue_counts(), (100, 1));
+        // The output stream is gone, so what is left will never play.
+        drop(consumer);
+        assert_eq!(active_queue_counts(), (0, 0));
+        assert_eq!(reported_queued_buffers(), 0);
+        end_test_session();
     }
 
-    fn restore_queue_counters() -> impl Drop {
-        struct Restore(u64, u64);
-        impl Drop for Restore {
-            fn drop(&mut self) {
-                BUFFERED_SAMPLES.store(self.0, Ordering::SeqCst);
-                QUEUED_BUFFERS.store(self.1, Ordering::SeqCst);
-            }
-        }
-        Restore(
-            BUFFERED_SAMPLES.load(Ordering::SeqCst),
-            QUEUED_BUFFERS.load(Ordering::SeqCst),
-        )
+    #[test]
+    fn a_superseded_session_cannot_reach_the_new_sessions_telemetry() {
+        let _guard = lock_global_state();
+        let old = begin_test_session();
+        let (mut old_producer, _old_consumer) = pcm_queue(old, 0);
+        assert!(old_producer.push(&[1.0; 100], || true));
+        end_test_session();
+
+        let new = begin_test_session();
+        assert_eq!(
+            active_queue_counts(),
+            (0, 0),
+            "the new session inherited queued audio"
+        );
+        // An old producer already past its `active` check keeps counting,
+        // but only into its own queue.
+        assert!(old_producer.push(&[1.0; 100], || true));
+        assert_eq!(active_queue_counts(), (0, 0));
+        // An old session that builds a queue late cannot attach it.
+        let (mut late_producer, _late_consumer) = pcm_queue(old, 0);
+        assert!(late_producer.push(&[1.0; 10], || true));
+        assert_eq!(active_queue_counts(), (0, 0));
+
+        let (mut producer, _consumer) = pcm_queue(new, 0);
+        assert!(producer.push(&[1.0; 7], || true));
+        assert_eq!(active_queue_counts(), (7, 1));
+        end_test_session();
     }
 
     #[test]
@@ -3908,7 +3999,7 @@ mod tests {
         let (rx, producer) = spawn_producer(session, stream.first_chunk, stream.body);
         // The fixture is one second. The ring is sized so the decoder can
         // finish without a callback draining it.
-        let (pcm_tx, mut pcm_rx) = pcm_queue(48_000 * 2 * 8);
+        let (pcm_tx, mut pcm_rx) = pcm_queue(session, 48_000 * 2 * 8);
         let stall = StallWatch::arm(STALL_CEILING);
         let result = open_symphonia_decoder(
             session,
@@ -5416,7 +5507,7 @@ mod tests {
         std::thread::spawn(move || {
             let stall = StallWatch::arm(ceiling);
             // Room for the whole fixture, so only the network can stall.
-            let (pcm_tx, _pcm_rx) = pcm_queue(48_000 * 2 * 20);
+            let (pcm_tx, _pcm_rx) = pcm_queue(session, 48_000 * 2 * 20);
             let result = RUNTIME.block_on(play_then_close(producer, || {
                 let mut track = open_symphonia_decoder(
                     session,
@@ -5569,8 +5660,14 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
             let stall = StallWatch::arm(Duration::from_millis(300));
-            let result =
-                wait_for_ffmpeg_prebuffer(session, &mut ffmpeg, &stall, u64::MAX, u64::MAX);
+            let result = wait_for_ffmpeg_prebuffer(
+                session,
+                &mut ffmpeg,
+                &stall,
+                &QueueCounters::default(),
+                u64::MAX,
+                u64::MAX,
+            );
             let _ = done_tx.send(result.map_err(|error| error.to_string()));
             ffmpeg
         });

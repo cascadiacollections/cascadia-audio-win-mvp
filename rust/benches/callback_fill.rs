@@ -9,8 +9,8 @@
 //! second pass times each call on its own and prints the median, p95, p99
 //! and worst call; each sample includes one `Instant::now` pair. That pass
 //! also runs `fill_output_contended`: `fill_output` while a producer thread
-//! pushes chunks of 1 to 64 samples, so the callback's counter decrements
-//! race the producer's increments on the same counters. Calls are spaced
+//! pushes chunks of 1 to 64 samples, so the callback reads the queue's
+//! totals while the producer keeps updating them. Calls are spaced
 //! out (untimed) so the producer can refill the ring between them, and the
 //! report gives the share of calls that found a full callback's worth.
 
