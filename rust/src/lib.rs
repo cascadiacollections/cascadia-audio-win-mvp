@@ -1187,6 +1187,29 @@ async fn open_http_stream(
     })
 }
 
+/// Sends `item` into the decoder's bounded channel without blocking a Tokio
+/// worker thread, giving up if the receiver is dropped or `session` stops.
+async fn send_to_decoder(
+    session: Session,
+    tx: &mpsc::SyncSender<IoResult<Bytes>>,
+    mut item: IoResult<Bytes>,
+) -> bool {
+    loop {
+        match tx.try_send(item) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                item = returned;
+                tokio::select! {
+                    biased;
+                    _ = session.until_inactive() => return false,
+                    _ = tokio::time::sleep(Duration::from_millis(5)) => {}
+                }
+            }
+        }
+    }
+}
+
 /// Forwards the HTTP body to the decoder thread. A network error is passed
 /// on as an `Err` item, so the decoder can tell it apart from the end of the
 /// stream; the channel closes after it.
@@ -1212,13 +1235,13 @@ where
             };
             match next {
                 Some(Ok(chunk)) => {
-                    if tx.send(Ok(chunk)).is_err() {
+                    if !send_to_decoder(session, &tx, Ok(chunk)).await {
                         break;
                     }
                 }
                 Some(Err(err)) => {
                     let message = redact_urls_in_text(&format!("stream read failed: {err}"));
-                    let _ = tx.send(Err(IoError::other(message)));
+                    let _ = send_to_decoder(session, &tx, Err(IoError::other(message))).await;
                     break;
                 }
                 None => break,
@@ -5728,5 +5751,79 @@ mod tests {
         let result = result.expect("the prebuffer wait never gave up on a silent ffmpeg");
         let error = result.expect_err("a silent ffmpeg is a failure");
         assert!(error.contains("stream stalled"), "{error}");
+    }
+
+    #[test]
+    fn producer_stops_and_does_not_starve_runtime_when_channel_is_full() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+
+        let make_stream = || {
+            let yielded = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&yielded);
+            let stream = futures::stream::iter((0..64).map(move |i| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(Bytes::from(vec![i as u8; 16]))
+            }));
+            (yielded, stream)
+        };
+
+        let (yielded1, stream1) = make_stream();
+        let (yielded2, stream2) = make_stream();
+        let (rx1, p1) = spawn_producer(session, None, stream1);
+        let (rx2, p2) = spawn_producer(session, None, stream2);
+
+        // Wait until both producers have filled their 32-slot channels and
+        // pulled chunk #33 to push.
+        let started = Instant::now();
+        while (yielded1.load(Ordering::SeqCst) < 33 || yielded2.load(Ordering::SeqCst) < 33)
+            && started.elapsed() < Duration::from_secs(2)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            yielded1.load(Ordering::SeqCst) >= 33 && yielded2.load(Ordering::SeqCst) >= 33,
+            "producers did not fill their channels"
+        );
+        // Let both tasks settle into sending chunk #33.
+        std::thread::sleep(Duration::from_millis(50));
+
+        // Both producers are backpressured on full channels, yet RUNTIME's
+        // two worker threads must remain free to run other async tasks.
+        let (probe_tx, probe_rx) = mpsc::channel();
+        let probe = RUNTIME.spawn(async move {
+            let _ = probe_tx.send(());
+        });
+        let runtime_responsive = probe_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+
+        // Stopping the session must exit both backpressured producers even
+        // while their receivers have not been dropped yet.
+        assert_eq!(cascadia_audio_stop(), 1);
+        let stop_started = Instant::now();
+        while !(p1.is_finished() && p2.is_finished())
+            && stop_started.elapsed() < Duration::from_secs(1)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let producers_stopped = p1.is_finished() && p2.is_finished();
+
+        // Always drop the receivers before asserting so a failing run frees
+        // any blocked Tokio worker threads for subsequent tests.
+        drop((rx1, rx2));
+        RUNTIME.block_on(async {
+            let _ = p1.await;
+            let _ = p2.await;
+            let _ = probe.await;
+        });
+        end_test_session();
+
+        assert!(
+            runtime_responsive,
+            "backpressured producers starved the Tokio runtime"
+        );
+        assert!(
+            producers_stopped,
+            "backpressured producers did not stop when the session stopped"
+        );
     }
 }
