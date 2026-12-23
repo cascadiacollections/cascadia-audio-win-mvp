@@ -1417,15 +1417,14 @@ fn classify_probed_audio(
     sniff: Option<&[u8]>,
 ) -> ProbedAudio {
     // Checked first so the classifier agrees with `open_route`, which sends
-    // an MP4 URL to ffmpeg without probing it.
-    if is_mp4_url(url) || sniffs_as_mp4(sniff) {
+    // an MP4 URL to ffmpeg without probing it, and so `video/mp4` or
+    // `application/mp4` streams are not sent to Symphonia when the first
+    // chunk is too short to sniff the box header.
+    if is_mp4_url(url) || sniffs_as_mp4(sniff) || content_type_is_mp4(content_type) {
         return ProbedAudio::SeekableMp4;
     }
     if !is_likely_aac(content_type, url, sniff) {
         return ProbedAudio::Symphonia;
-    }
-    if content_type_is_mp4(content_type) {
-        return ProbedAudio::SeekableMp4;
     }
     ProbedAudio::ElementaryAac
 }
@@ -5188,6 +5187,26 @@ mod tests {
         assert!(is_mp4_url("https://h/a.M4A#frag"));
         assert!(!is_mp4_url("https://h/a.aac?file=b.m4a"));
         assert!(!sniffs_as_mp4(Some(b"\0\0\0\x1cfty")));
+    }
+
+    #[test]
+    fn classifies_video_and_application_mp4_without_extension_or_full_box() {
+        for content_type in [
+            "video/mp4",
+            "application/mp4",
+            "VIDEO/MP4; codecs=mp4a.40.2",
+        ] {
+            assert_eq!(
+                classify_probed_audio(Some(content_type), "https://h/stream", Some(b"\0\0\0\x1c")),
+                ProbedAudio::SeekableMp4,
+                "{content_type}"
+            );
+            assert_eq!(
+                classify_probed_audio(Some(content_type), "https://h/stream", None),
+                ProbedAudio::SeekableMp4,
+                "{content_type} without sniff bytes"
+            );
+        }
     }
 
     /// Runs the real ffmpeg on `source` and returns its f32 samples at 48 kHz
