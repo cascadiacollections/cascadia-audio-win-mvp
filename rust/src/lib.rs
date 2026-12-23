@@ -79,6 +79,11 @@ static HTTP_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
 /// has been stopped and superseded by a newer start keeps its old generation,
 /// so its threads can tell they no longer own the global playback state.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// Generation of the session most recently stopped by `cascadia_audio_stop`.
+/// Kept separately from `PLAYBACK_STATE` so a rejected start transitioning
+/// `Stopping` to `Error` while the stopped session winds down does not make
+/// that session report an unexpected stop and overwrite the rejection error.
+static STOPPED_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Serialises start, stop, session state writes and session teardown.
 static SESSION_LOCK: Mutex<()> = Mutex::new(());
 
@@ -217,7 +222,9 @@ impl Session {
     /// True if the session ended because it was stopped or superseded, as
     /// opposed to failing on its own.
     fn stop_requested(self) -> bool {
-        !self.is_current() || stop_requested()
+        !self.is_current()
+            || STOPPED_GENERATION.load(Ordering::SeqCst) == self.generation
+            || stop_requested()
     }
 
     /// Resolves when this session should abandon an in-flight await.
@@ -714,6 +721,7 @@ fn reject_start(message: &str) {
 pub extern "C" fn cascadia_audio_stop() -> i32 {
     let _guard = lock_session();
     if PLAYING.swap(false, Ordering::SeqCst) {
+        STOPPED_GENERATION.store(GENERATION.load(Ordering::SeqCst), Ordering::SeqCst);
         set_state(PlaybackState::Stopping);
         STOP_NOTIFY.notify_waiters();
     }
@@ -4776,6 +4784,27 @@ mod tests {
         session.finish(Ok(()));
         assert_eq!(state(), PlaybackState::Stopped);
         end_test_session();
+    }
+
+    #[test]
+    fn a_stopped_session_preserves_a_rejected_start_error_while_winding_down() {
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let result = RUNTIME.block_on(run_with_reconnects(session, STABLE_PLAYBACK, || async {
+            assert_eq!(cascadia_audio_stop(), 1);
+            // A rejected start arrives while the stopped session is still
+            // unwinding, moving the state from Stopping to Error.
+            // SAFETY: null is allowed and rejected.
+            assert_eq!(unsafe { cascadia_audio_start(std::ptr::null()) }, 0);
+            Err(anyhow!("playback stopped"))
+        }));
+        session.finish(result);
+        let final_state = state();
+        let error = LAST_ERROR.lock().expect("error lock").clone();
+        end_test_session();
+
+        assert_eq!(final_state, PlaybackState::Error);
+        assert_eq!(error, "stream URL is null");
     }
 
     const SINE_AAC: &[u8] = include_bytes!("../tests/fixtures/sine-1s.aac");
