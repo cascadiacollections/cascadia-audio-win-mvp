@@ -1354,16 +1354,21 @@ fn sniffs_as_mp4(sniff: Option<&[u8]>) -> bool {
         .is_some_and(|kind| matches!(kind, b"ftyp" | b"styp" | b"moov" | b"moof"))
 }
 
+/// Bare `type/subtype` of a `Content-Type` header, lower-cased and stripped of
+/// parameters (`; codecs=...`), so parameters cannot misclassify the media type.
+fn media_type(content_type: Option<&str>) -> Option<String> {
+    let media = content_type?.split(';').next()?.trim();
+    (!media.is_empty()).then(|| media.to_ascii_lowercase())
+}
+
 fn is_likely_aac(content_type: Option<&str>, url: &str, sniff: Option<&[u8]>) -> bool {
-    let content_type_aac = content_type
-        .map(|ct| ct.to_ascii_lowercase())
-        .map(|ct| {
-            ct.contains("aac")
-                || ct.contains("aacp")
-                || ct.contains("x-aac")
-                || ct.contains("audio/mp4")
-        })
-        .unwrap_or(false);
+    let content_type_aac = media_type(content_type).is_some_and(|ct| {
+        ct.contains("aac")
+            || ct.contains("aacp")
+            || ct.contains("x-aac")
+            || ct == "audio/mp4"
+            || ct == "audio/mp4a-latm"
+    });
     if content_type_aac {
         return true;
     }
@@ -1406,9 +1411,10 @@ enum ProbedAudio {
 }
 
 fn content_type_is_mp4(content_type: Option<&str>) -> bool {
-    content_type
-        .map(|ct| ct.to_ascii_lowercase().contains("mp4"))
-        .unwrap_or(false)
+    matches!(
+        media_type(content_type).as_deref(),
+        Some("audio/mp4" | "video/mp4" | "application/mp4" | "audio/m4a" | "audio/x-m4a")
+    )
 }
 
 fn classify_probed_audio(
@@ -1417,15 +1423,13 @@ fn classify_probed_audio(
     sniff: Option<&[u8]>,
 ) -> ProbedAudio {
     // Checked first so the classifier agrees with `open_route`, which sends
-    // an MP4 URL to ffmpeg without probing it.
-    if is_mp4_url(url) || sniffs_as_mp4(sniff) {
+    // an MP4 URL to ffmpeg without probing it, and so MP4/M4A content types
+    // are not sent to Symphonia when the first chunk is too short to sniff.
+    if is_mp4_url(url) || sniffs_as_mp4(sniff) || content_type_is_mp4(content_type) {
         return ProbedAudio::SeekableMp4;
     }
     if !is_likely_aac(content_type, url, sniff) {
         return ProbedAudio::Symphonia;
-    }
-    if content_type_is_mp4(content_type) {
-        return ProbedAudio::SeekableMp4;
     }
     ProbedAudio::ElementaryAac
 }
@@ -5188,6 +5192,58 @@ mod tests {
         assert!(is_mp4_url("https://h/a.M4A#frag"));
         assert!(!is_mp4_url("https://h/a.aac?file=b.m4a"));
         assert!(!sniffs_as_mp4(Some(b"\0\0\0\x1cfty")));
+    }
+
+    #[test]
+    fn classifies_content_type_from_media_type_not_parameters() {
+        // Elementary AAC with RFC 6381 codecs=mp4a.* parameters must stay on
+        // the piped elementary AAC route rather than reopening over loopback.
+        for content_type in [
+            r#"audio/aac; codecs="mp4a.40.2""#,
+            "audio/aacp; codecs=mp4a.40.5",
+            "audio/mp4a-latm",
+        ] {
+            assert_eq!(
+                classify_probed_audio(Some(content_type), "https://h/live", Some(b"\xff\xf1")),
+                ProbedAudio::ElementaryAac,
+                "{content_type}"
+            );
+        }
+
+        // MP3 streams whose Content-Type parameters mention mp4 or aac must
+        // stay on Symphonia.
+        for content_type in [
+            r#"audio/mpeg; name="mp4-radio""#,
+            r#"audio/mpeg; name="aac-radio""#,
+        ] {
+            assert_eq!(
+                classify_probed_audio(Some(content_type), "https://h/live", Some(b"ID3\x04")),
+                ProbedAudio::Symphonia,
+                "{content_type}"
+            );
+        }
+
+        // MP4/M4A container MIME types must route to SeekableMp4 even without
+        // an extension or full box header in the first chunk.
+        for content_type in [
+            "video/mp4",
+            "application/mp4",
+            "VIDEO/MP4; codecs=mp4a.40.2",
+            "audio/m4a",
+            "audio/x-m4a",
+            "AUDIO/X-M4A; codecs=mp4a.40.2",
+        ] {
+            assert_eq!(
+                classify_probed_audio(Some(content_type), "https://h/stream", Some(b"\0\0\0\x1c")),
+                ProbedAudio::SeekableMp4,
+                "{content_type}"
+            );
+            assert_eq!(
+                classify_probed_audio(Some(content_type), "https://h/stream", None),
+                ProbedAudio::SeekableMp4,
+                "{content_type} without sniff bytes"
+            );
+        }
     }
 
     /// Runs the real ffmpeg on `source` and returns its f32 samples at 48 kHz
