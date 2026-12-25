@@ -311,12 +311,25 @@ impl SideTotals {
 struct QueueCounters {
     pushed: SideTotals,
     consumed: SideTotals,
+    /// Set when the producer side is dropped after its last push.
+    finished: AtomicBool,
     /// Set when the callback side is dropped. Nothing left in the ring will
     /// play, so the queue reports nothing buffered from then on.
     abandoned: AtomicBool,
 }
 
 impl QueueCounters {
+    fn is_finished(&self) -> bool {
+        self.finished.load(Ordering::Acquire)
+    }
+
+    /// Total samples pushed so far. When called after [`Self::is_finished`]
+    /// returns true, the Acquire load on `finished` synchronises with the
+    /// producer's drop so this includes every pushed chunk.
+    fn pushed_samples(&self) -> u64 {
+        self.pushed.samples.load(Ordering::Relaxed)
+    }
+
     /// Samples and chunks pushed but not yet played. Callable from any
     /// thread.
     ///
@@ -391,7 +404,6 @@ pub struct CallbackFill {
 pub struct PcmProducer {
     samples: rtrb::Producer<f32>,
     lengths: rtrb::Producer<u32>,
-    finished: Arc<AtomicBool>,
     counters: Arc<QueueCounters>,
 }
 
@@ -401,7 +413,6 @@ pub struct PcmConsumer {
     lengths: rtrb::Consumer<u32>,
     /// Samples still owed from the chunk whose length was already popped.
     pending: u32,
-    finished: Arc<AtomicBool>,
     counters: Arc<QueueCounters>,
 }
 
@@ -423,20 +434,17 @@ pub fn pcm_queue_with_capacity(samples: usize) -> (PcmProducer, PcmConsumer) {
     let samples = samples.max(2);
     let (sample_producer, sample_consumer) = rtrb::RingBuffer::new(samples);
     let (length_producer, length_consumer) = rtrb::RingBuffer::new(LENGTH_RECORDS);
-    let finished = Arc::new(AtomicBool::new(false));
     let counters = Arc::new(QueueCounters::default());
     (
         PcmProducer {
             samples: sample_producer,
             lengths: length_producer,
-            finished: Arc::clone(&finished),
             counters: Arc::clone(&counters),
         },
         PcmConsumer {
             samples: sample_consumer,
             lengths: length_consumer,
             pending: 0,
-            finished,
             counters,
         },
     )
@@ -547,7 +555,7 @@ impl Drop for PcmProducer {
     fn drop(&mut self) {
         // After the last successful push. An Acquire load that sees this
         // also sees those samples.
-        self.finished.store(true, Ordering::Release);
+        self.counters.finished.store(true, Ordering::Release);
     }
 }
 
@@ -566,7 +574,7 @@ impl PcmConsumer {
                     Ok(0) => continue,
                     Ok(len) => self.pending = len,
                     Err(_) => {
-                        if !saw_finished && self.finished.load(Ordering::Acquire) {
+                        if !saw_finished && self.counters.is_finished() {
                             saw_finished = true;
                             continue;
                         }
@@ -586,7 +594,7 @@ impl PcmConsumer {
                 .pop_partial_slice(&mut output[written..written + want]);
             let n = filled.len();
             if n == 0 {
-                if !saw_finished && self.finished.load(Ordering::Acquire) {
+                if !saw_finished && self.counters.is_finished() {
                     saw_finished = true;
                     continue;
                 }
@@ -1635,21 +1643,41 @@ struct FfmpegGuard {
     cancel_feed: Option<Arc<AtomicBool>>,
     /// Dropped after the child is reaped, which closes the loopback port.
     loopback: Option<LoopbackServer>,
+    /// Upstream read error recorded by the piped AAC feeder before closing
+    /// ffmpeg's stdin, so a mid-stream network drop is not mistaken for EOF.
+    feed_error: Option<Arc<Mutex<Option<String>>>>,
+    /// Cached exit status once the child has exited, so repeated polls stay
+    /// consistent across prebuffering and playback.
+    exit_status: Option<std::process::ExitStatus>,
 }
 
 impl FfmpegGuard {
     fn try_wait(&mut self) -> IoResult<Option<std::process::ExitStatus>> {
-        self.child.try_wait()
+        if let Some(status) = self.exit_status {
+            return Ok(Some(status));
+        }
+        if let Some(status) = self.child.try_wait()? {
+            self.exit_status = Some(status);
+        }
+        Ok(self.exit_status)
     }
 
-    /// "ffmpeg exited unexpectedly", with the loopback server's last failure
-    /// to fetch the stream, which says more than ffmpeg's exit status.
-    fn exit_error(&self, status: std::process::ExitStatus) -> anyhow::Error {
-        match self
-            .loopback
+    fn upstream_error(&self) -> Option<String> {
+        self.loopback
             .as_ref()
             .and_then(LoopbackServer::upstream_error)
-        {
+            .or_else(|| {
+                self.feed_error
+                    .as_ref()
+                    .and_then(|err| err.lock().unwrap_or_else(PoisonError::into_inner).clone())
+            })
+    }
+
+    /// "ffmpeg exited unexpectedly", with the loopback server's or pipe
+    /// feeder's last failure to fetch the stream, which says more than
+    /// ffmpeg's exit status.
+    fn exit_error(&self, status: std::process::ExitStatus) -> anyhow::Error {
+        match self.upstream_error() {
             Some(upstream) => anyhow!("ffmpeg exited unexpectedly: {status}; {upstream}"),
             None => anyhow!("ffmpeg exited unexpectedly: {status}"),
         }
@@ -1683,6 +1711,7 @@ fn spawn_aac_feeder<W>(
     rx: Receiver<IoResult<Bytes>>,
     icy_interval: Option<usize>,
     mut stdin: W,
+    feed_error: Arc<Mutex<Option<String>>>,
 ) -> Vec<JoinHandle<Result<()>>>
 where
     W: Write + Send + 'static,
@@ -1713,7 +1742,13 @@ where
             let n = match source.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => n,
-                Err(_) => break,
+                Err(err) => {
+                    if err.kind() != ErrorKind::UnexpectedEof {
+                        *feed_error.lock().unwrap_or_else(PoisonError::into_inner) =
+                            Some(err.to_string());
+                    }
+                    break;
+                }
             };
             if stdin.write_all(&buffer[..n]).is_err() {
                 break;
@@ -1810,6 +1845,7 @@ fn spawn_ffmpeg_aac(
     let mut threads = Vec::new();
     let mut cancel_feed = None;
     let mut loopback = None;
+    let mut feed_error = None;
     match source {
         AacSource::Pipe { rx, icy_interval } => {
             let Some(stdin) = child.stdin.take() else {
@@ -1818,14 +1854,17 @@ fn spawn_ffmpeg_aac(
                 return Err(anyhow!("ffmpeg stdin unavailable"));
             };
             let cancel = Arc::new(AtomicBool::new(false));
+            let error = Arc::new(Mutex::new(None));
             threads.extend(spawn_aac_feeder(
                 session,
                 Arc::clone(&cancel),
                 rx,
                 icy_interval,
                 stdin,
+                Arc::clone(&error),
             ));
             cancel_feed = Some(cancel);
+            feed_error = Some(error);
         }
         AacSource::Loopback(server) => loopback = Some(server),
     }
@@ -1835,6 +1874,8 @@ fn spawn_ffmpeg_aac(
         threads,
         cancel_feed,
         loopback,
+        feed_error,
+        exit_status: None,
     })
 }
 
@@ -1934,6 +1975,13 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource, stall: &StallWatch) ->
         return Err(error);
     }
 
+    if !session.is_active() {
+        drop(pcm_rx);
+        return Ok(());
+    }
+
+    let drained = Arc::new(AtomicBool::new(false));
+    let drained_in_callback = Arc::clone(&drained);
     let stream = device.build_output_stream(
         config,
         move |output: &mut [f32], _| {
@@ -1943,7 +1991,10 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource, stall: &StallWatch) ->
             }
 
             let volume = f32::from_bits(VOLUME_BITS.load(Ordering::Relaxed));
-            pcm_rx.fill_output(output, volume, output_sample_rate, output_channels);
+            let fill = pcm_rx.fill_output(output, volume, output_sample_rate, output_channels);
+            if fill.drained {
+                drained_in_callback.store(true, Ordering::SeqCst);
+            }
         },
         {
             let fault = fault.clone();
@@ -1954,31 +2005,71 @@ fn decode_aac_ffmpeg(session: Session, source: AacSource, stall: &StallWatch) ->
     stream.play()?;
     session.set_state(PlaybackState::Playing);
 
-    let mut ffmpeg_exit = None;
-    while session.is_active() && !fault.is_set() && !stall.expired() {
-        if let Some(status) = ffmpeg.try_wait()? {
-            ffmpeg_exit = Some(ffmpeg.exit_error(status));
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(50));
-    }
+    let ffmpeg_result = wait_for_ffmpeg_exit(session, &mut ffmpeg, &fault, stall, &queue);
 
     // The stdout thread's push gives up on a fault, so this join returns
     // even though the dead stream no longer drains the ring.
     drop(ffmpeg);
-    std::thread::sleep(Duration::from_millis(10));
     fault.check()?;
-    if let Some(error) = ffmpeg_exit {
-        return Err(error);
+    ffmpeg_result?;
+    stall.check()?;
+
+    // The stream ended normally: let the queued audio play out before the
+    // output stream is dropped, unless playback is stopped meanwhile.
+    if session.is_active() && queue.is_finished() {
+        let started = Instant::now();
+        while session.is_active()
+            && !fault.is_set()
+            && !drained.load(Ordering::SeqCst)
+            && started.elapsed() < MAX_DRAIN_WAIT
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        fault.check()?;
+        if session.is_active() && drained.load(Ordering::SeqCst) && output_sample_rate > 0 {
+            // The device still holds up to one callback's worth of samples.
+            std::thread::sleep(Duration::from_secs_f64(
+                f64::from(OUTPUT_BUFFER_FRAMES) / f64::from(output_sample_rate),
+            ));
+        }
     }
-    stall.check()
+    Ok(())
+}
+
+/// Polls `ffmpeg` while audio plays until playback stops, a device fault or
+/// stall occurs, or `ffmpeg` exits. A clean exit (`0`) after producing audio
+/// with no upstream or feeder error ends playback normally; any other exit
+/// returns an error so the reconnect path takes over.
+fn wait_for_ffmpeg_exit(
+    session: Session,
+    ffmpeg: &mut FfmpegGuard,
+    fault: &OutputFault,
+    stall: &StallWatch,
+    queue: &QueueCounters,
+) -> Result<()> {
+    while session.is_active() && !fault.is_set() && !stall.expired() {
+        if let Some(status) = ffmpeg.try_wait()? {
+            if !status.success() {
+                return Err(ffmpeg.exit_error(status));
+            }
+            if queue.is_finished() {
+                if ffmpeg.upstream_error().is_some() || queue.pushed_samples() == 0 {
+                    return Err(ffmpeg.exit_error(status));
+                }
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
 }
 
 /// Waits until ffmpeg has queued `samples` samples or `chunks` chunks of
-/// PCM in `queue`, or playback stops. Fails if ffmpeg exits first, or if the stall
-/// ceiling passes: ffmpeg that never writes a sample (a stream that
-/// trickles, or that it cannot decode) used to keep the session in
-/// `Buffering` for good.
+/// PCM in `queue`, finished decoding a short stream cleanly, or playback
+/// stops. Fails if ffmpeg exits abnormally, with an upstream error, without
+/// producing audio, or if the stall ceiling passes: ffmpeg that never writes
+/// a sample (a stream that trickles, or that it cannot decode) used to keep
+/// the session in `Buffering` for good.
 fn wait_for_ffmpeg_prebuffer(
     session: Session,
     ffmpeg: &mut FfmpegGuard,
@@ -1988,14 +2079,22 @@ fn wait_for_ffmpeg_prebuffer(
     chunks: u64,
 ) -> Result<()> {
     while session.is_active() {
-        if let Some(status) = ffmpeg.try_wait()? {
-            return Err(ffmpeg.exit_error(status));
-        }
-        stall.check()?;
         let (queued_samples, queued_chunks) = queue.queued();
         if queued_samples >= samples || queued_chunks >= chunks {
             break;
         }
+        if let Some(status) = ffmpeg.try_wait()? {
+            if !status.success() {
+                return Err(ffmpeg.exit_error(status));
+            }
+            if queue.is_finished() {
+                if ffmpeg.upstream_error().is_some() || queue.pushed_samples() == 0 {
+                    return Err(ffmpeg.exit_error(status));
+                }
+                break;
+            }
+        }
+        stall.check()?;
         std::thread::sleep(Duration::from_millis(10));
     }
     Ok(())
@@ -3217,18 +3316,34 @@ mod tests {
 
         let (mut reader, writer) = std::io::pipe().expect("pipe");
         let cancel = Arc::new(AtomicBool::new(false));
-        let threads = spawn_aac_feeder(session, Arc::clone(&cancel), rx, Some(4), writer);
+        let feed_error = Arc::new(Mutex::new(None));
+        let threads = spawn_aac_feeder(
+            session,
+            Arc::clone(&cancel),
+            rx,
+            Some(4),
+            writer,
+            Arc::clone(&feed_error),
+        );
         let mut output = Vec::new();
         reader.read_to_end(&mut output).expect("read feeder output");
         for thread in threads {
             thread.join().expect("feeder thread").expect("feeder");
         }
         assert_eq!(output, audio);
+        assert_eq!(*feed_error.lock().expect("feed_error"), None);
 
         let (_hold, rx) = mpsc::sync_channel::<IoResult<Bytes>>(1);
         let (mut reader, writer) = std::io::pipe().expect("pipe");
         let cancel = Arc::new(AtomicBool::new(false));
-        let threads = spawn_aac_feeder(session, Arc::clone(&cancel), rx, None, writer);
+        let threads = spawn_aac_feeder(
+            session,
+            Arc::clone(&cancel),
+            rx,
+            None,
+            writer,
+            Arc::new(Mutex::new(None)),
+        );
         let started = Instant::now();
         cancel.store(true, Ordering::SeqCst);
         for thread in threads {
@@ -4105,6 +4220,8 @@ mod tests {
             threads: vec![reader],
             cancel_feed: None,
             loopback: None,
+            feed_error: None,
+            exit_status: None,
         });
         let elapsed = started.elapsed();
         assert!(
@@ -5709,5 +5826,206 @@ mod tests {
         let result = result.expect("the prebuffer wait never gave up on a silent ffmpeg");
         let error = result.expect_err("a silent ffmpeg is a failure");
         assert!(error.contains("stream stalled"), "{error}");
+    }
+
+    #[test]
+    fn short_mp4_finishing_before_prebuffer_target_succeeds_without_error() {
+        if Command::new(FFMPEG)
+            .arg("-version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("ffmpeg is not installed; skipping");
+            return;
+        }
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let (address, _) = serve_ranges(SINE_M4A_FASTSTART.to_vec(), "audio/mp4", None);
+        let url = marked_url(address, "/podcast/short.m4a");
+        let Ok(StreamRoute::Ffmpeg { source, .. }) = RUNTIME.block_on(open_route(session, &url))
+        else {
+            panic!("an .m4a URL goes to ffmpeg");
+        };
+
+        let sample_rate = 48_000u32;
+        let channels = 2usize;
+        let prebuffer_samples = (sample_rate as usize) * channels * 4;
+        let prebuffer_frames = 96usize;
+        let (pcm_tx, mut pcm_rx) = pcm_queue(session, prebuffer_samples);
+        let queue = Arc::clone(&pcm_tx.counters);
+
+        let mut ffmpeg =
+            spawn_ffmpeg_aac(session, OsStr::new(FFMPEG), source, sample_rate, channels)
+                .expect("spawn ffmpeg");
+        let stall = StallWatch::arm(STALL_CEILING);
+        let producer_stall = stall.clone();
+        let mut child_stdout = BufReader::new(ffmpeg.child.stdout.take().expect("stdout"));
+        let mut child_stderr = BufReader::new(ffmpeg.child.stderr.take().expect("stderr"));
+        let stdout_thread = std::thread::spawn(move || -> Result<()> {
+            let mut pcm_tx = pcm_tx;
+            let mut buffer = [0u8; 65536];
+            let mut reader = F32leReader::default();
+            while session.is_active() {
+                let n = match child_stdout.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => n,
+                };
+                let samples = reader.decode(&buffer[..n]);
+                if !samples.is_empty() {
+                    if !pcm_tx.push(&samples, || {
+                        session.is_active() && !producer_stall.expired()
+                    }) {
+                        break;
+                    }
+                    producer_stall.progress();
+                }
+            }
+            Ok(())
+        });
+        let stderr_thread = std::thread::spawn(move || -> Result<()> {
+            let mut buffer = [0u8; 2048];
+            while let Ok(n) = child_stderr.read(&mut buffer) {
+                if n == 0 {
+                    break;
+                }
+            }
+            Ok(())
+        });
+        ffmpeg.threads.push(stdout_thread);
+        ffmpeg.threads.push(stderr_thread);
+
+        let prebuffer_result = wait_for_ffmpeg_prebuffer(
+            session,
+            &mut ffmpeg,
+            &stall,
+            &queue,
+            prebuffer_samples as u64,
+            prebuffer_frames as u64,
+        );
+        let exit_result = wait_for_ffmpeg_exit(
+            session,
+            &mut ffmpeg,
+            &OutputFault::default(),
+            &stall,
+            &queue,
+        );
+        drop(ffmpeg);
+        let played = drain(&mut pcm_rx, 4096);
+        end_test_session();
+
+        prebuffer_result.expect("a short finite MP4 finishing cleanly must not fail prebuffering");
+        exit_result.expect("a clean ffmpeg exit after decoding audio must not fail playback");
+        assert_about_one_second(&played);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffmpeg_exit_distinguishes_clean_eof_empty_output_and_pipe_feed_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = lock_global_state();
+        let session = begin_test_session();
+        let dir = std::env::temp_dir().join(format!("cawm-exit-ffmpeg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("fake ffmpeg dir");
+        let program = dir.join("ffmpeg");
+        // Drains stdin and exits 0 (so piped feeder reaches EOF or its error).
+        std::fs::write(&program, "#!/bin/sh\ncat >/dev/null\nexit 0\n").expect("write fake ffmpeg");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod fake ffmpeg");
+        for _ in 0..100 {
+            match Command::new(&program).stdin(Stdio::null()).status() {
+                Err(err) if err.kind() == ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                _ => break,
+            }
+        }
+
+        let stall = StallWatch::arm(STALL_CEILING);
+        let fault = OutputFault::default();
+
+        // 1. Clean exit 0 with audio pushed succeeds.
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(Ok(Bytes::from_static(b"ADTS"))).expect("send");
+        drop(tx);
+        let mut ffmpeg = spawn_ffmpeg_aac(
+            session,
+            program.as_os_str(),
+            AacSource::Pipe {
+                rx,
+                icy_interval: None,
+            },
+            48_000,
+            2,
+        )
+        .expect("spawn fake ffmpeg");
+        let (mut pcm_tx, _pcm_rx) = pcm_queue(session, 1024);
+        let queue = Arc::clone(&pcm_tx.counters);
+        assert!(pcm_tx.push(&[0.25, -0.25, 0.5, -0.5], || true));
+        drop(pcm_tx);
+        let clean = wait_for_ffmpeg_exit(session, &mut ffmpeg, &fault, &stall, &queue);
+        drop(ffmpeg);
+        clean.expect("clean exit 0 after audio must succeed");
+
+        // 2. Clean exit 0 with zero audio produced is still an error.
+        let (_tx, rx) = mpsc::sync_channel::<IoResult<Bytes>>(1);
+        drop(_tx);
+        let mut ffmpeg = spawn_ffmpeg_aac(
+            session,
+            program.as_os_str(),
+            AacSource::Pipe {
+                rx,
+                icy_interval: None,
+            },
+            48_000,
+            2,
+        )
+        .expect("spawn fake ffmpeg");
+        let (pcm_tx, _pcm_rx) = pcm_queue(session, 1024);
+        let queue = Arc::clone(&pcm_tx.counters);
+        drop(pcm_tx);
+        let empty = wait_for_ffmpeg_exit(session, &mut ffmpeg, &fault, &stall, &queue);
+        drop(ffmpeg);
+        let err = empty.expect_err("exit 0 without producing audio must fail");
+        assert!(
+            err.to_string().contains("ffmpeg exited unexpectedly"),
+            "{err}"
+        );
+
+        // 3. A mid-stream network error on piped AAC is reported even when
+        // ffmpeg sees stdin EOF and exits 0 after producing audio.
+        let (tx, rx) = mpsc::sync_channel(4);
+        tx.send(Ok(Bytes::from_static(b"ADTS"))).expect("send");
+        tx.send(Err(IoError::other("stream read failed: connection reset")))
+            .expect("send error");
+        drop(tx);
+        let mut ffmpeg = spawn_ffmpeg_aac(
+            session,
+            program.as_os_str(),
+            AacSource::Pipe {
+                rx,
+                icy_interval: None,
+            },
+            48_000,
+            2,
+        )
+        .expect("spawn fake ffmpeg");
+        let (mut pcm_tx, _pcm_rx) = pcm_queue(session, 1024);
+        let queue = Arc::clone(&pcm_tx.counters);
+        assert!(pcm_tx.push(&[0.25, -0.25], || true));
+        drop(pcm_tx);
+        let dropped = wait_for_ffmpeg_exit(session, &mut ffmpeg, &fault, &stall, &queue);
+        drop(ffmpeg);
+        end_test_session();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let err = dropped.expect_err("a dropped pipe feed must fail so reconnects trigger");
+        assert!(
+            err.to_string()
+                .contains("stream read failed: connection reset"),
+            "missing pipe feed error: {err}"
+        );
     }
 }
